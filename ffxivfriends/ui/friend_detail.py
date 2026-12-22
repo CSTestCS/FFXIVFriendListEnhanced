@@ -18,6 +18,8 @@ from ..worlds import data_center_for
 from .util import ago, status_text
 
 
+MESSAGE_LIMIT = 5000  # newest messages shown before "Show older"
+
 SHORT_CHANNEL = {
     "Free Company": "FC", "Tell (out)": "Tell", "Alliance": "Ally", "Novice Network": "NN",
     "PvP Team": "PvP", "Shout": "Shout", "Party": "Party", "Say": "Say", "Yell": "Yell",
@@ -192,24 +194,35 @@ class FriendDetail(QWidget):
         self.chat.setWordWrap(True)
         hh = self.chat.horizontalHeader()
         for c in (0, 1, 2):
-            hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+            hh.setSectionResizeMode(c, QHeaderView.Interactive)  # sized once per fill (fast)
         hh.setSectionResizeMode(3, QHeaderView.Stretch)
         self.chat.setTextElideMode(Qt.ElideNone)
         self.chat.setContextMenuPolicy(Qt.CustomContextMenu)
         self.chat.customContextMenuRequested.connect(self._chat_menu)
         self.chat_count = QLabel()
+        self.show_all_btn = QPushButton()
+        self.show_all_btn.setVisible(False)
+        self.show_all_btn.clicked.connect(self._load_all)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.chat_count, 1)
+        bottom.addWidget(self.show_all_btn)
         l = QVBoxLayout(w)
         l.addLayout(top)
         l.addWidget(self.chat, 1)
-        l.addWidget(self.chat_count)
+        l.addLayout(bottom)
         self._messages = []
+        self._total_messages = 0
+        self._show_all = False
         return w
 
     # --------------------------------------------------------------- show
     def show_friend(self, friend: Friend | None, timeout_min: int = 30):
+        same = friend is not None and self.friend is not None and friend.id == self.friend.id
         if self._save_timer.isActive():
             self._save_timer.stop()
             self._save_notes()
+        if not same:
+            self._show_all = False
         self.friend = friend
         self.setEnabled(friend is not None)
         if friend is None:
@@ -227,6 +240,8 @@ class FriendDetail(QWidget):
             self.met_via.setCurrentText("")
             self._loading = False
             self._messages = []
+            self._total_messages = 0
+            self.show_all_btn.setVisible(False)
             self.chat.setRowCount(0)
             self.chat_count.clear()
             self.tabs.setTabText(2, "Conversations")
@@ -275,15 +290,21 @@ class FriendDetail(QWidget):
             self.jobs_grid.addWidget(QLabel(f"{job}: <b>{lvl}</b>"), i // cols, i % cols)
         self.bio.setText(f.bio or "—")
 
-        self.tags.setText(f.tags)
-        self.notes.setPlainText(f.notes)
-        self.location.setText(f.location)
-        self.met_as.setText(f.met_as)
-        self.met_via.setCurrentText(f.met_via)
+        # On a refresh of the same friend, leave fields alone while you're editing them.
+        def put(widget, setter, value, current):
+            if not (same and widget.hasFocus()) and current != value:
+                setter(value)
+
+        put(self.tags, self.tags.setText, f.tags, self.tags.text())
+        put(self.notes, self.notes.setPlainText, f.notes, self.notes.toPlainText())
+        put(self.location, self.location.setText, f.location, self.location.text())
+        put(self.met_as, self.met_as.setText, f.met_as, self.met_as.text())
+        put(self.met_via, self.met_via.setCurrentText, f.met_via, self.met_via.currentText())
         self.status_combo.setCurrentText(f.status)
-        self.saved_lbl.setText("")
+        if not same:
+            self.saved_lbl.setText("")
         self._loading = False
-        self.reload_chat()
+        self.reload_chat(keep_position=same)
 
     def _clear_jobs(self):
         while self.jobs_grid.count():
@@ -291,10 +312,40 @@ class FriendDetail(QWidget):
             if it.widget():
                 it.widget().setParent(None)
 
-    def reload_chat(self):
+    def reload_chat(self, keep_position: bool = True):
+        """Reload the conversation. Nothing happens if it didn't change, and the
+        scroll position is kept unless you were already at the newest message."""
         if not self.friend:
             return
-        self._messages = self.db.messages_for(self.friend.id)
+        total = self.db.message_count(self.friend.id)
+        limit = total if self._show_all else MESSAGE_LIMIT
+        msgs = self.db.messages_for(self.friend.id, limit=max(limit, 1))
+        old_ids = [m.id for m in self._messages]
+        new_ids = [m.id for m in msgs]
+        if keep_position and new_ids == old_ids:
+            return
+        # Common case: only newer messages arrived. Append them instead of rebuilding.
+        tail = []
+        if keep_position and old_ids and old_ids[-1] in new_ids:
+            k = new_ids.index(old_ids[-1])
+            tail = msgs[k + 1:]
+            if new_ids[:k + 1] != old_ids[len(old_ids) - (k + 1):]:
+                tail = []  # something older changed (e.g. deleted): rebuild
+        unfiltered = not self.chat_filter.text().strip() and self.chat_channel.currentText() == "All channels"
+        if tail and unfiltered:
+            self._messages = self._messages + tail
+            self._total_messages = total
+            self._append_rows(tail)
+            self._refresh_channels()
+            self.tabs.setTabText(2, f"Conversations ({total})")
+            return
+        self._messages = msgs
+        self._total_messages = total
+        self._refresh_channels()
+        self._fill_chat(keep_position=keep_position)
+        self.tabs.setTabText(2, f"Conversations ({total})")
+
+    def _refresh_channels(self):
         chans = sorted({m.channel for m in self._messages})
         cur = self.chat_channel.currentText()
         self.chat_channel.blockSignals(True)
@@ -304,8 +355,13 @@ class FriendDetail(QWidget):
         if cur in chans:
             self.chat_channel.setCurrentText(cur)
         self.chat_channel.blockSignals(False)
-        self._fill_chat()
-        self.tabs.setTabText(2, f"Conversations ({len(self._messages)})")
+
+    def _load_all(self):
+        self._show_all = True
+        sb = self.chat.verticalScrollBar()
+        from_bottom = sb.maximum() - sb.value()
+        self.reload_chat(keep_position=False)
+        sb.setValue(sb.maximum() - from_bottom)  # stay on the same message
 
     def _filtered_messages(self):
         q = self.chat_filter.text().lower().strip()
@@ -314,11 +370,50 @@ class FriendDetail(QWidget):
                 if (ch == "All channels" or m.channel == ch)
                 and (not q or q in m.text.lower() or q in m.sender.lower())]
 
-    def _fill_chat(self):
+    def _fill_chat(self, *_, keep_position: bool = False):
+        sb = self.chat.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 2
+        old_value = sb.value()
         msgs = self._filtered_messages()
+        self.chat.setUpdatesEnabled(False)
+        try:
+            self.chat.setRowCount(0)
+            self._write_rows(msgs, 0)
+            for c in (0, 1, 2):
+                self.chat.resizeColumnToContents(c)
+            self.chat.resizeRowsToContents()
+        finally:
+            self.chat.setUpdatesEnabled(True)
+        if keep_position and not at_bottom:
+            sb.setValue(old_value)
+        else:
+            self.chat.scrollToBottom()
+        self._update_counts(len(msgs))
+
+    def _append_rows(self, new_msgs):
+        """Add new messages at the end without rebuilding the table."""
+        sb = self.chat.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 2
+        start = self.chat.rowCount()
+        self._write_rows(new_msgs, start)
+        for r in range(start, self.chat.rowCount()):
+            self.chat.resizeRowToContents(r)
+        if at_bottom:
+            self.chat.scrollToBottom()
+        self._update_counts(self.chat.rowCount())
+
+    def _update_counts(self, shown: int):
+        hidden = self._total_messages - len(self._messages)
+        self.show_all_btn.setVisible(hidden > 0)
+        if hidden > 0:
+            self.show_all_btn.setText(f"Show {hidden:,} older message(s)")
+        self.chat_count.setText(f"{shown:,} message(s)")
+
+    def _write_rows(self, msgs, start: int):
         my_names = {v.get("name") for v in (self.db.get_setting("my_characters", {}) or {}).values()}
-        self.chat.setRowCount(len(msgs))
-        for i, m in enumerate(msgs):
+        self.chat.setRowCount(start + len(msgs))
+        you = QColor("#9fb8d8")
+        for i, m in enumerate(msgs, start):
             sender = m.sender
             if m.channel == "Tell (out)":
                 sender = f"You → {m.sender}"
@@ -333,11 +428,8 @@ class FriendDetail(QWidget):
                 if j == 0:
                     it.setData(Qt.UserRole, m.id)
                 if j == 2 and sender.startswith("You"):
-                    it.setForeground(QColor("#9fb8d8"))
+                    it.setForeground(you)
                 self.chat.setItem(i, j, it)
-        self.chat.resizeRowsToContents()
-        self.chat.scrollToBottom()
-        self.chat_count.setText(f"{len(msgs)} message(s)")
 
     # -------------------------------------------------------------- saving
     def _save_notes(self):

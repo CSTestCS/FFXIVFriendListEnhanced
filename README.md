@@ -82,6 +82,11 @@ on your list. Two caveats:
   characters share that name, you pick the right one with right-click → *Link to a different Lodestone
   character*. Busy public channels (Say, Shout, Novice Network) are off by default so a trip to Limsa
   doesn't add 200 strangers. Removed players are never re-added, and you can undo that in Settings.
+- **All your logs are read**, including every character folder and every file back to your first one. The
+  first import of years of logs can take a few minutes; the status bar shows progress and friends appear
+  as they're found. **Log report** in the toolbar lists each character folder with how many files were
+  found and read and the oldest and newest dates, so you can check nothing was missed. A file the app
+  can't read is listed there and skipped; it never stops the rest of the import.
 - The file format isn't officially documented. The parser follows community documentation and checks the
   file structure for consistency, but if a patch changes the format, use screenshots until the app is updated.
 

@@ -41,6 +41,11 @@ class ScanResult:
     status_updates: int = 0
     new_friend_ids: list[int] = field(default_factory=list)
     characters: dict[str, str] = field(default_factory=dict)  # folder -> your character name
+    total_files: int = 0          # log files found (read now or earlier)
+    unreadable: list[str] = field(default_factory=list)  # files whose layout wasn't recognised
+    errors: list[str] = field(default_factory=list)      # files that failed to import
+    first_ts: float = 0.0         # oldest / newest chat line read in this scan
+    last_ts: float = 0.0
 
 
 def ingest_chat_entries(
@@ -94,7 +99,7 @@ def ingest_chat_entries(
                 prev = met_updates.get(friend.id, (friend.met_at or float("inf"), ""))[0]
                 if e.ts < prev and group:
                     met_updates[friend.id] = (float(e.ts), group)
-                if world and not friend.world:
+                if world and not friend.world and not db.find_friend(name, world):
                     db.update_friend(friend.id, world=world)
                     friend.world = world
 
@@ -144,13 +149,22 @@ def ingest_chat_entries(
     return added, status_updates
 
 
+WANTED_TYPES = chatlog.CONVERSATION_TYPES | chatlog.STATUS_TYPES
+DETECT_SAMPLE_FILES = 60
+
+
 def scan_chat_logs(
     db: Database,
     game_dir: str | None,
     friends_only: bool = True,
     auto_add: AutoAdd | None = None,
+    progress=None,
 ) -> ScanResult:
-    """Read new/changed log files (oldest first, so "met" dates are the earliest)."""
+    """Read new/changed log files (oldest first, so "met" dates are the earliest).
+
+    ``progress(done, total)`` is called after every file. A file that can't be
+    read is reported in the result and skipped; it never stops the scan.
+    """
     res = ScanResult()
     if (db.get_setting("chatlog_parser_version", 1) or 1) < PARSER_VERSION:
         # Earlier versions misread real log files: read everything again and
@@ -164,43 +178,62 @@ def scan_chat_logs(
     for path in chatlog.find_log_files(game_dir):
         by_folder.setdefault(chatlog.character_folder(path), []).append(path)
 
+    def mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    todo: list[tuple[str, Path]] = []
     for folder, paths in by_folder.items():
-        paths.sort(key=lambda p: (p.stat().st_mtime if p.exists() else 0, p.name))
-        info = my_chars.get(folder) or {}
-        me = info.get("name", "")
-        parsed: dict[Path, list[chatlog.ChatEntry]] = {}
-        if not me:
-            # Work out whose logs these are from all files in the folder.
+        paths.sort(key=lambda p: (mtime(p), p.name))
+        res.total_files += len(paths)
+        if not (my_chars.get(folder) or {}).get("name"):
+            # Work out whose logs these are from the most recent files.
             sample: list[chatlog.ChatEntry] = []
-            for p in paths:
+            for p in paths[-DETECT_SAMPLE_FILES:]:
                 try:
-                    parsed[p] = chatlog.parse_log_file(p)
-                except OSError:
+                    sample.extend(chatlog.parse_log_file(p, chatlog.CONVERSATION_TYPES))
+                except Exception:  # noqa: BLE001 - reported later when the file is read
                     continue
-                sample.extend(parsed[p])
             me = chatlog.detect_own_name(sample)
             if me:
                 my_chars[folder] = {"name": me, "manual": False}
                 db.set_setting("my_characters", my_chars)
-        res.characters[folder] = me
+        res.characters[folder] = (my_chars.get(folder) or {}).get("name", "")
+        for p in paths:
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if db.logfile_state(str(p)) != (st.st_size, st.st_mtime):
+                todo.append((folder, p))
 
-        for path in paths:
-            try:
-                st = path.stat()
-            except OSError:
-                continue
-            size, mtime = db.logfile_state(str(path))
-            if size == st.st_size and mtime == st.st_mtime:
-                continue
-            try:
-                entries = parsed.get(path) or chatlog.parse_log_file(path)
-            except OSError:
-                continue  # the game may be writing it right now; retry next scan
-            a, s = ingest_chat_entries(db, entries, str(path), friends_only, me, auto_add, res)
-            res.messages += a
-            res.status_updates += s
+    for i, (folder, path) in enumerate(todo):
+        try:
+            st = path.stat()
+            data = path.read_bytes()
+            entries = chatlog.parse_log_bytes(data, WANTED_TYPES)
+            if not entries and not chatlog.layout_ok(data):
+                res.unreadable.append(str(path))
+            else:
+                with db.batch():
+                    a, s = ingest_chat_entries(db, entries, str(path), friends_only, res.characters[folder],
+                                               auto_add, res)
+                res.messages += a
+                res.status_updates += s
+                if entries:
+                    first, last = entries[0].ts, entries[-1].ts
+                    res.first_ts = min(res.first_ts or first, first)
+                    res.last_ts = max(res.last_ts, last)
             res.files += 1
             db.set_logfile_state(str(path), st.st_size, st.st_mtime)
+        except OSError:
+            pass  # the game may be writing it right now; retry next scan
+        except Exception as e:  # noqa: BLE001 - never let one file stop the scan
+            res.errors.append(f"{path.name}: {e.__class__.__name__}: {e}")
+        if progress:
+            progress(i + 1, len(todo))
     if res.new_friend_ids:
         db.relink_messages()
     return res

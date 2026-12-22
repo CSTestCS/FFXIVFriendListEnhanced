@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from ffxivfriends import chatlog, lodestone
+from ffxivfriends import ingest as ingest_mod
 from ffxivfriends.chatparse import group_rows, match_friend_rows, parse_chat_text
 from ffxivfriends.db import Database
 from ffxivfriends.ingest import AutoAdd, ingest_chat_entries, save_screenshot_messages, scan_chat_logs
@@ -371,3 +372,39 @@ def test_existing_install_rereads_logs_after_parser_fix(db, tmp_path):
     r = scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True))
     assert r.files == 1 and r.characters == {"FFXIV_CHR01": "Main Char"}
     assert len(db.list_friends()) == 2
+
+
+def test_one_bad_file_does_not_stop_the_scan(db, tmp_path, monkeypatch):
+    _write_logs(tmp_path, "FFXIV_CHR01", [
+        [(1700000000, 0x18, "Pal One", "first", "Siren"), (1700000001, 0x18, "Main Char", "hi")],
+        [(1700000100, 0x18, "Pal Two", "boom", "Siren")],
+        [(1700000200, 0x18, "Pal Three", "third", "Siren")],
+    ])
+    d = tmp_path / "FFXIV_CHR01" / "log"
+    (d / "00000009.log").write_bytes(b"\xff" * 5000)  # garbage file
+    real_ingest = ingest_mod.ingest_chat_entries
+
+    def flaky(db_, entries, *a, **k):
+        if any(e.text == "boom" for e in entries):
+            raise ValueError("simulated failure")
+        return real_ingest(db_, entries, *a, **k)
+
+    monkeypatch.setattr(ingest_mod, "ingest_chat_entries", flaky)
+    seen = []
+    r = scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True), progress=lambda a, b: seen.append((a, b)))
+    names = sorted(f.name for f in db.list_friends())
+    assert names == ["Pal One", "Pal Three"]
+    assert len(r.errors) == 1 and "simulated failure" in r.errors[0]
+    assert [os.path.basename(u) for u in r.unreadable] == ["00000009.log"]
+    assert seen[-1] == (4, 4) and r.total_files == 4
+
+
+def test_folder_reports(tmp_path):
+    _write_logs(tmp_path, "FFXIV_CHR01", [
+        [(1600000000, 0x18, "Pal One", "old")],
+        [(1700000000, 0x18, "Pal One", "new"), (1700000050, 0x29, "", "battle")],
+    ])
+    (tmp_path / "FFXIV_CHR01" / "log" / "00000009.log").write_bytes(b"\xff" * 100)
+    [r] = chatlog.folder_reports(tmp_path)
+    assert (r.files, r.readable, r.lines, r.first_ts, r.last_ts) == (3, 2, 3, 1600000000, 1700000050)
+    assert r.unreadable == ["00000009.log"]

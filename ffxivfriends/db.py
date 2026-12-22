@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 import time
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -209,12 +210,34 @@ class Database:
     def __init__(self, path: str | Path | None = None):
         self.path = str(path or (app_data_dir() / "friends.sqlite3"))
         self._lock = threading.RLock()
+        self._batch_depth = 0
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self._migrate()
         self.conn.executescript(SCHEMA)
-        self.conn.commit()
+        self._commit()
+
+    def _commit(self) -> None:
+        if self._batch_depth == 0:
+            self.conn.commit()
+
+    @contextmanager
+    def batch(self):
+        """Group many writes into one transaction (much faster on Windows)."""
+        with self._lock:
+            self._batch_depth += 1
+            try:
+                yield
+            except BaseException:
+                self._batch_depth -= 1
+                if self._batch_depth == 0:
+                    self.conn.rollback()
+                raise
+            else:
+                self._batch_depth -= 1
+                if self._batch_depth == 0:
+                    self.conn.commit()
 
     def _migrate(self) -> None:
         """Add columns introduced after the first release to existing databases."""
@@ -229,7 +252,7 @@ class Database:
         ]:
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE friends ADD COLUMN {col} {ddl}")
-        self.conn.commit()
+        self._commit()
 
     # ------------------------------------------------------------ settings
     def get_setting(self, key: str, default=None):
@@ -248,7 +271,7 @@ class Database:
                 "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, json.dumps(value)),
             )
-            self.conn.commit()
+            self._commit()
 
     # ------------------------------------------------------------- friends
     def _row_to_friend(self, row: sqlite3.Row) -> Friend:
@@ -298,7 +321,7 @@ class Database:
     def ignore(self, name: str, world: str = "") -> None:
         with self._lock:
             self.conn.execute("INSERT OR IGNORE INTO ignored(name, world) VALUES(?, ?)", (name, world or ""))
-            self.conn.commit()
+            self._commit()
 
     def is_ignored(self, name: str, world: str = "") -> bool:
         with self._lock:
@@ -314,12 +337,12 @@ class Database:
     def clear_ignored(self) -> None:
         with self._lock:
             self.conn.execute("DELETE FROM ignored")
-            self.conn.commit()
+            self._commit()
 
     def rename_met_as(self, old: str, new: str) -> None:
         with self._lock:
             self.conn.execute("UPDATE friends SET met_as=? WHERE met_as=?", (new, old))
-            self.conn.commit()
+            self._commit()
 
     def all_met_via(self) -> list[str]:
         with self._lock:
@@ -337,7 +360,7 @@ class Database:
         qs = ", ".join("?" for _ in data)
         with self._lock:
             cur = self.conn.execute(f"INSERT INTO friends({cols}) VALUES({qs})", tuple(data.values()))
-            self.conn.commit()
+            self._commit()
             fid = cur.lastrowid
         # Re-attach any previously logged messages from this person.
         if relink:
@@ -351,12 +374,12 @@ class Database:
         sets = ", ".join(f"{k}=?" for k in values)
         with self._lock:
             self.conn.execute(f"UPDATE friends SET {sets} WHERE id=?", (*values.values(), friend_id))
-            self.conn.commit()
+            self._commit()
 
     def delete_friend(self, friend_id: int) -> None:
         with self._lock:
             self.conn.execute("DELETE FROM friends WHERE id=?", (friend_id,))
-            self.conn.commit()
+            self._commit()
 
     def mark_seen(self, friend_id: int, ts: float, source: str) -> None:
         with self._lock:
@@ -364,7 +387,7 @@ class Database:
                 "UPDATE friends SET last_seen_at=?, last_seen_source=? WHERE id=? AND last_seen_at < ?",
                 (ts, source, friend_id, ts),
             )
-            self.conn.commit()
+            self._commit()
 
     def set_status(self, friend_id: int, status: str, ts: float, location: str | None = None) -> None:
         with self._lock:
@@ -380,7 +403,7 @@ class Database:
                     "UPDATE friends SET status=?, status_at=?, location=? WHERE id=?",
                     (status, ts, location, friend_id),
                 )
-            self.conn.commit()
+            self._commit()
 
     def all_tags(self) -> list[str]:
         tags: set[str] = set()
@@ -401,7 +424,7 @@ class Database:
                     (m.friend_id, m.ts, m.channel, m.sender, m.text, m.source, m.source_ref, h),
                 )
                 added += cur.rowcount
-            self.conn.commit()
+            self._commit()
         return added
 
     def messages_for(self, friend_id: int, limit: int = 5000) -> list[Message]:
@@ -420,7 +443,7 @@ class Database:
     def delete_message(self, message_id: int) -> None:
         with self._lock:
             self.conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
-            self.conn.commit()
+            self._commit()
 
     def relink_messages(self) -> int:
         """Attach unassigned messages whose sender matches a friend's name."""
@@ -438,7 +461,7 @@ class Database:
                 if fid:
                     self.conn.execute("UPDATE messages SET friend_id=? WHERE id=?", (fid, r["id"]))
                     changed += 1
-            self.conn.commit()
+            self._commit()
         return changed
 
     # --------------------------------------------------------- screenshots
@@ -447,7 +470,7 @@ class Database:
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO screenshots(path, added_at) VALUES(?, ?)", (path, time.time())
             )
-            self.conn.commit()
+            self._commit()
             return cur.rowcount > 0
 
     def pending_screenshots(self) -> list[str]:
@@ -460,7 +483,7 @@ class Database:
     def mark_screenshot(self, path: str, processed: int = 1) -> None:
         with self._lock:
             self.conn.execute("UPDATE screenshots SET processed=? WHERE path=?", (processed, path))
-            self.conn.commit()
+            self._commit()
 
     def known_screenshot(self, path: str) -> bool:
         with self._lock:
@@ -471,7 +494,7 @@ class Database:
         """Forget which chat log files were read, so the next scan reads them all again."""
         with self._lock:
             self.conn.execute("DELETE FROM logfiles")
-            self.conn.commit()
+            self._commit()
 
     def logfile_state(self, path: str) -> tuple[int, float]:
         with self._lock:
@@ -485,7 +508,7 @@ class Database:
                 "ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime",
                 (path, size, mtime),
             )
-            self.conn.commit()
+            self._commit()
 
     def close(self) -> None:
         with self._lock:

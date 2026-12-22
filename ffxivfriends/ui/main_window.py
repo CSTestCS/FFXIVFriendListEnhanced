@@ -5,7 +5,7 @@ import os
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHeaderView,
@@ -21,10 +21,15 @@ from ..services import lodestone_fields
 from ..worlds import DATA_CENTERS, WORLD_TO_DC, data_center_for
 from .add_friend import AddFriendDialog
 from .friend_detail import FriendDetail
+from .log_report import LogReportDialog
 from .screenshot_dialog import ScreenshotDialog
 from .settings_dialog import SettingsDialog, default_screenshot_dir, setting
 from .util import STATUS_COLOR, STATUS_ORDER, ago, effective_status, status_text
 from .workers import run_job
+
+class _ScanSignals(QObject):
+    progress = Signal(int, int)  # emitted from the scan thread, delivered on the UI thread
+
 
 SORTS = [
     ("Name", lambda f, c: f.name.lower()),
@@ -61,6 +66,8 @@ class MainWindow(QMainWindow):
         self._refreshing = False
         self._chatlog_busy = False
         self._ss_dialog: ScreenshotDialog | None = None
+        self._scan_signals = _ScanSignals()
+        self._scan_signals.progress.connect(self._scan_progress)
 
         self._build_toolbar()
         self._build_filters()
@@ -132,6 +139,7 @@ class MainWindow(QMainWindow):
         self.cl_action = act("💬 Chat log import", self.toggle_chatlog, checkable=True,
                              tip="Read conversations from the chat log files FFXIV saves on disk")
         act("Scan now", self.poll_chatlogs, tip="Read new chat log files now")
+        act("Log report", self.open_log_report, tip="Which chat log files were found and read")
         tb.addSeparator()
         act("Export CSV…", self.export_csv)
         act("Settings", self.open_settings, "Ctrl+,")
@@ -374,12 +382,14 @@ class MainWindow(QMainWindow):
                 if c == STATUS_COL:
                     it.setForeground(QColor(STATUS_COLOR[es]))
                 t.setItem(r, c, it)
-        t.blockSignals(False)
         if select:
+            # Restore the selection silently: a momentary "nothing selected" would
+            # make the detail panel reload (losing your scroll position).
             t.clearSelection()
             for r, f in enumerate(rows):
                 if f.id in select:
                     t.setRangeSelected(QTableWidgetSelectionRange(r, 0, r, len(COLUMNS) - 1), True)
+        t.blockSignals(False)
         self.count_lbl.setText(f"Showing {len(rows)} of {len(self.friends)} friends")
         self._selection_changed()
 
@@ -685,16 +695,24 @@ class MainWindow(QMainWindow):
         friends_only = setting(self.db, "chatlog_friends_only")
         auto = AutoAdd(enabled=setting(self.db, "auto_add_enabled"), groups=setting(self.db, "auto_add_groups"))
 
+        self._scan_started = time.time()
+        self._last_partial_reload = time.time()
+
         def done(res):
             self._chatlog_busy = False
+            self._last_scan = res
             new = res.new_friend_ids
-            if res.files == 0 and not find_log_files(game_dir):
+            problems = len(res.unreadable) + len(res.errors)
+            if res.total_files == 0:
                 self.statusBar().showMessage("No FFXIV chat log files found - check the folder in Settings.", 8000)
-            elif res.messages or res.status_updates or new:
-                msg = f"Chat logs: {res.messages} new message(s), {res.status_updates} status update(s)"
+            elif res.messages or res.status_updates or new or problems:
+                msg = (f"Chat logs: read {res.files:,} file(s): {res.messages:,} new message(s), "
+                       f"{res.status_updates} status update(s)")
                 if new:
                     msg += f", {len(new)} player(s) added"
-                self.statusBar().showMessage(msg + ".", 10000)
+                if problems:
+                    msg += f". {problems} file(s) couldn't be read - see Log report"
+                self.statusBar().showMessage(msg + ".", 20000)
                 self._after_import()
                 if new and self.tray.isVisible():
                     self.tray.showMessage("New players added", f"{len(new)} player(s) you met were added from "
@@ -708,7 +726,19 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Chat log scan failed: {msg}", 8000)
             self._update_status()
 
-        run_job(scan_chat_logs, self.db, game_dir, friends_only, auto, on_done=done, on_fail=fail)
+        run_job(scan_chat_logs, self.db, game_dir, friends_only, auto, self._scan_signals.progress.emit,
+                on_done=done, on_fail=fail)
+
+    def _scan_progress(self, done: int, total: int):
+        if total > 3:
+            self._update_status(f"Reading chat logs: {done:,} / {total:,} files")
+        # On a big first import, show results as they come in (every 5 s).
+        if done < total and time.time() - self._last_partial_reload > 5:
+            self._last_partial_reload = time.time()
+            self._after_import()
+
+    def open_log_report(self):
+        LogReportDialog(self.db, getattr(self, "_last_scan", None), self).exec()
 
     # ------------------------------------------------------------ misc
     def _update_status(self, busy: str = ""):

@@ -5,6 +5,8 @@ drop-downs, data-center filtering and for splitting "NameWorld" strings that
 appear in chat logs for cross-world players.
 """
 
+import re
+
 DATA_CENTERS: dict[str, list[str]] = {
     # North America
     "Aether": ["Adamantoise", "Cactuar", "Faerie", "Gilgamesh", "Jenova", "Midgardsormr", "Sargatanas", "Siren"],
@@ -131,6 +133,11 @@ def data_center_for(world: str) -> str:
     return WORLD_TO_DC.get(normalize_world(world), "")
 
 
+_WORLD_SUFFIX = re.compile(
+    r"^(?P<head>.*\S)\s*(?P<world>" + "|".join(sorted(ALL_WORLDS, key=len, reverse=True)) + r")$"
+)
+
+
 def split_name_world(text: str) -> tuple[str, str]:
     """Split strings such as 'Kae YoshiGilgamesh' or 'Kae Yoshi@Gilgamesh'.
 
@@ -140,10 +147,8 @@ def split_name_world(text: str) -> tuple[str, str]:
     if "@" in t:
         a, b = t.split("@", 1)
         return a.strip(), normalize_world(b)
-    for w in sorted(ALL_WORLDS, key=len, reverse=True):
-        if t.endswith(w) and len(t) > len(w):
-            head = t[: -len(w)].rstrip()
-            # Only accept if what's left still looks like "First Last"
-            if " " in head:
-                return head, w
+    m = _WORLD_SUFFIX.match(t)
+    # Only accept if what's left still looks like "First Last"
+    if m and " " in m.group("head"):
+        return m.group("head").rstrip(), m.group("world")
     return t, ""

@@ -242,7 +242,7 @@ def _plausible_ts(ts: int) -> bool:
     return 1356998400 <= ts <= 4102444800  # 2013 .. 2100
 
 
-def _try_layout(data: bytes, count: int) -> list[ChatEntry] | None:
+def _try_layout(data: bytes, count: int, wanted: set[int] | None = None) -> list[ChatEntry] | None:
     if count <= 0 or 8 + count * 4 > len(data):
         return None
     offsets = list(struct.unpack_from(f"<{count}I", data, 8))
@@ -259,21 +259,33 @@ def _try_layout(data: bytes, count: int) -> list[ChatEntry] | None:
         starts = [0] + offsets[:-1]
         ends = offsets
     entries = []
-    bad = 0
+    bad = good = 0
     for s, e in zip(starts, ends):
         if e <= s:
             continue  # unused slot
-        entry = _parse_entry(data[base + s: base + e])
-        if entry is None or not _plausible_ts(entry.ts):
+        if e - s < 8:
             bad += 1
             continue
-        entries.append(entry)
-    if not entries or bad > max(2, len(starts) // 10):
+        ts, code = struct.unpack_from("<IH", data, base + s)
+        if not _plausible_ts(ts):
+            bad += 1
+            continue
+        good += 1
+        if wanted is not None and (code & 0x7F) not in wanted:
+            continue  # cheap skip: battle spam etc. is never decoded
+        entry = _parse_entry(data[base + s: base + e])
+        if entry is not None:
+            entries.append(entry)
+    if not good or bad > max(2, (good + bad) // 10):
         return None
     return entries
 
 
-def parse_log_bytes(data: bytes) -> list[ChatEntry]:
+def parse_log_bytes(data: bytes, wanted: set[int] | None = None) -> list[ChatEntry]:
+    """Parse a log file. With ``wanted`` only entries of those chat types are decoded.
+
+    Raises nothing for damaged data; returns [] when the layout isn't recognised.
+    """
     if len(data) < 8:
         return []
     a, b = struct.unpack_from("<II", data, 0)
@@ -282,15 +294,26 @@ def parse_log_bytes(data: bytes) -> list[ChatEntry]:
         candidates.append(b - a)
     candidates += [b, a]
     for count in candidates:
-        res = _try_layout(data, count)
+        res = _try_layout(data, count, wanted)
         if res is not None:
             return res
     return []
 
 
-def parse_log_file(path: str | os.PathLike) -> list[ChatEntry]:
+def parse_log_file(path: str | os.PathLike, wanted: set[int] | None = None) -> list[ChatEntry]:
     with open(path, "rb") as f:
-        return parse_log_bytes(f.read())
+        return parse_log_bytes(f.read(), wanted)
+
+
+def layout_ok(data: bytes) -> bool:
+    """True if the bytes look like a valid log file (even with no chat in it)."""
+    if len(data) < 8:
+        return False
+    a, b = struct.unpack_from("<II", data, 0)
+    for count in ([b - a] if b > a else []) + [b, a]:
+        if _try_layout(data, count, wanted=set()) is not None:
+            return True
+    return False
 
 
 # -------------------------------------------------------------- discovery
@@ -384,3 +407,53 @@ def build_log_bytes(entries: list[tuple]) -> bytes:
         pos += len(bl)
         ends.append(pos)
     return struct.pack("<II", 0, len(blobs)) + struct.pack(f"<{len(ends)}I", *ends) + b"".join(blobs)
+
+
+@dataclass
+class FolderReport:
+    folder: str
+    files: int = 0
+    readable: int = 0
+    lines: int = 0
+    first_ts: int = 0
+    last_ts: int = 0
+    unreadable: list[str] | None = None
+
+
+def time_range(data: bytes) -> tuple[int, int, int] | None:
+    """(oldest ts, newest ts, number of lines) of a log file, or None if unrecognised."""
+    if len(data) < 8:
+        return None
+    a, b = struct.unpack_from("<II", data, 0)
+    for count in ([b - a] if b > a else []) + [b, a]:
+        if count <= 0 or 8 + count * 4 > len(data) or _try_layout(data, count, wanted=set()) is None:
+            continue
+        offsets = struct.unpack_from(f"<{count}I", data, 8)
+        base = 8 + count * 4
+        starts = list(offsets) if offsets[0] == 0 else [0] + list(offsets[:-1])
+        ends = list(offsets[1:]) + [len(data) - base] if offsets[0] == 0 else list(offsets)
+        stamps = [struct.unpack_from("<I", data, base + s)[0] for s, e in zip(starts, ends) if e - s >= 8]
+        stamps = [t for t in stamps if _plausible_ts(t)]
+        if stamps:
+            return min(stamps), max(stamps), len(stamps)
+    return None
+
+
+def folder_reports(game_dir: str | os.PathLike | None = None) -> list[FolderReport]:
+    """Summarise every character's log folder (for the "Chat log report" window)."""
+    reports: dict[str, FolderReport] = {}
+    for path in find_log_files(game_dir):
+        r = reports.setdefault(character_folder(path), FolderReport(character_folder(path), unreadable=[]))
+        r.files += 1
+        try:
+            rng = time_range(path.read_bytes())
+        except OSError:
+            rng = None
+        if rng is None:
+            r.unreadable.append(path.name)
+            continue
+        r.readable += 1
+        r.lines += rng[2]
+        r.first_ts = min(r.first_ts or rng[0], rng[0])
+        r.last_ts = max(r.last_ts, rng[1])
+    return sorted(reports.values(), key=lambda r: r.folder)
