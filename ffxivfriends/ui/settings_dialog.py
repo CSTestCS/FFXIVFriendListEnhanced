@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .. import chatlog, ocr
+from .. import autostart, chatlog, ocr
 from ..db import Database
 
 DEFAULTS = {
@@ -15,7 +15,8 @@ DEFAULTS = {
     "screenshot_dir": "",
     "screenshot_open_immediately": False,
     "chatlog_enabled": False,
-    "chatlog_friends_only": True,
+    "chatlog_keep_all": True,
+    "close_to_tray": True,
     "auto_add_enabled": True,
     "auto_add_groups": list(chatlog.DEFAULT_MEET_GROUPS),
     "auto_add_lodestone": True,
@@ -82,8 +83,9 @@ class SettingsDialog(QDialog):
         f2 = QFormLayout(g2)
         self.cl_on = QCheckBox("Import conversations from FFXIV's own chat log files")
         self.cl_on.setChecked(setting(db, "chatlog_enabled"))
-        self.cl_friends = QCheckBox("Only keep messages from/to people on this friend list")
-        self.cl_friends.setChecked(setting(db, "chatlog_friends_only"))
+        self.cl_friends = QCheckBox("Also keep conversations with people who aren't on your list yet\n"
+                                    "(so their history is there if you add them later)")
+        self.cl_friends.setChecked(setting(db, "chatlog_keep_all"))
         self.cl_int = QSpinBox()
         self.cl_int.setRange(10, 3600)
         self.cl_int.setSuffix(" s")
@@ -98,6 +100,20 @@ class SettingsDialog(QDialog):
                      "a while after they were sent, at the latest after you log out.")
         lbl.setWordWrap(True)
         f2.addRow(lbl)
+        warn = QLabel("<b>Important:</b> FFXIV reuses its log files: each time you log in it starts writing "
+                      "over the previous session's files. The app saves everything it reads, so keep it "
+                      "running (in the tray) while you play, or at least open it between play sessions.")
+        warn.setWordWrap(True)
+        f2.addRow(warn)
+        self.autostart = QCheckBox("Start with Windows (in the tray), so no session is missed")
+        self.autostart.setChecked(autostart.is_enabled())
+        if not autostart.supported():
+            self.autostart.setEnabled(False)
+            self.autostart.setToolTip("Only available in the Windows .exe")
+        self.close_tray = QCheckBox("Closing the window keeps the app running in the tray")
+        self.close_tray.setChecked(setting(db, "close_to_tray"))
+        f2.addRow(self.autostart)
+        f2.addRow(self.close_tray)
 
         rescan = QPushButton("Re-read all chat logs")
         rescan.setToolTip("Read every log file again (e.g. after changing the auto-add channels)")
@@ -211,7 +227,13 @@ class SettingsDialog(QDialog):
         s("screenshot_dir", self.ss_dir.text().strip())
         s("screenshot_open_immediately", self.ss_open.isChecked())
         s("chatlog_enabled", self.cl_on.isChecked())
-        s("chatlog_friends_only", self.cl_friends.isChecked())
+        s("chatlog_keep_all", self.cl_friends.isChecked())
+        s("close_to_tray", self.close_tray.isChecked())
+        if self.autostart.isEnabled() and self.autostart.isChecked() != autostart.is_enabled():
+            try:
+                autostart.set_enabled(self.autostart.isChecked())
+            except OSError as e:
+                QMessageBox.warning(self, "Start with Windows", f"Couldn't change the startup setting: {e}")
         s("chatlog_interval", self.cl_int.value())
         s("game_dir", self.game_dir.text().strip())
         s("ocr_engine", self.engine.currentText())

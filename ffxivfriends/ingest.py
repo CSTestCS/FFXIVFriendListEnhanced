@@ -17,7 +17,8 @@ def _friend_index(db: Database) -> dict[str, int]:
 
 
 REPLY_WINDOW = 600  # seconds
-PARSER_VERSION = 2  # bump to make existing installs re-read all chat logs
+PARSER_VERSION = 3  # bump to make existing installs re-read all chat logs
+PUBLIC_SPAM_TYPES = {0x0B, 0x1E, 0x1B}  # Shout, Yell, Novice Network: only kept for friends
 
 
 @dataclass
@@ -69,10 +70,10 @@ def ingest_chat_entries(
     msgs: list[Message] = []
     status_updates = 0
     met_updates: dict[int, tuple[float, str]] = {}
-    # Your own lines carry no recipient. Attach them to the friend you were
-    # talking with in the same channel (who spoke within REPLY_WINDOW before or after).
-    last_friend: dict[int, tuple[int, float]] = {}   # chat type -> (friend id, ts)
-    pending_mine: dict[int, list[Message]] = {}       # chat type -> your lines waiting for a friend
+    # Your own lines carry no recipient. Attach them to whoever you were talking
+    # with in the same channel (who spoke within REPLY_WINDOW before or after).
+    last_speaker: dict[int, tuple[str, int | None, float]] = {}  # chat type -> (name, friend id, ts)
+    pending_mine: dict[int, list[Message]] = {}                  # chat type -> your lines waiting
 
     for e in entries:
         name = extract_name(e.sender)
@@ -107,24 +108,26 @@ def ingest_chat_entries(
         if e.type in chatlog.CONVERSATION_TYPES and is_me:
             mine = Message(friend_id=None, ts=e.ts, channel=e.channel, sender=e.sender, text=e.text,
                            source="chatlog", source_ref=source_ref)
-            lf = last_friend.get(e.type)
-            if lf and e.ts - lf[1] <= REPLY_WINDOW:
-                mine.friend_id = lf[0]
+            ls = last_speaker.get(e.type)
+            if ls and e.ts - ls[2] <= REPLY_WINDOW:
+                mine.partner, mine.friend_id = ls[0], ls[1]
                 msgs.append(mine)
             else:
                 pending_mine.setdefault(e.type, []).append(mine)
             continue
-        if e.type in chatlog.CONVERSATION_TYPES and fid is not None:
-            last_friend[e.type] = (fid, e.ts)
+        if e.type in chatlog.CONVERSATION_TYPES and name and e.type != 0x0C:
+            last_speaker[e.type] = (name, fid, e.ts)
             for mine in pending_mine.pop(e.type, []):
                 if e.ts - mine.ts <= REPLY_WINDOW:
-                    mine.friend_id = fid
+                    mine.partner, mine.friend_id = name, fid
                     msgs.append(mine)
         if e.type in chatlog.CONVERSATION_TYPES:
-            if friends_only and fid is None:
+            # Keep lines from people not (yet) on your list too, so adding them
+            # later brings their history with them. Public spam is skipped.
+            if fid is None and (friends_only or e.type in PUBLIC_SPAM_TYPES or not name):
                 continue
             msgs.append(Message(friend_id=fid, ts=e.ts, channel=e.channel, sender=e.sender, text=e.text,
-                                source="chatlog", source_ref=source_ref))
+                                source="chatlog", source_ref=source_ref, sender_name=name))
             if fid and e.type != 0x0C:  # an outgoing tell doesn't prove they're online
                 db.mark_seen(fid, e.ts, f"chat ({e.channel})")
                 db.set_status(fid, "online", e.ts)
@@ -139,7 +142,7 @@ def ingest_chat_entries(
                     break
 
     if not friends_only:
-        msgs.extend(m for ms in pending_mine.values() for m in ms)
+        msgs.extend(m for ms in pending_mine.values() for m in ms)  # nobody answered: keep anyway
     for fid, (ts, group) in met_updates.items():
         f = next((x for x in friends if x.id == fid), None)
         if f is None or (f.met_at and f.met_at <= ts):

@@ -42,17 +42,22 @@ class LogReportDialog(QDialog):
             lines += [f"Unreadable (layout not recognised): {p}" for p in last_scan.unreadable]
             lines += [f"Failed: {e}" for e in last_scan.errors]
             self.details.setPlainText("\n".join(lines))
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.itemSelectionChanged.connect(self._show_files)
+        self._reports = []
+        self._scan_text = self.details.toPlainText()
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
         lay.addWidget(self.info)
         lay.addWidget(self.table, 1)
-        lay.addWidget(QLabel("Details"))
+        lay.addWidget(QLabel("Details (select a character to list its log files)"))
         lay.addWidget(self.details)
         lay.addWidget(bb)
         run_job(chatlog.folder_reports, self.game_dir, on_done=self._show, on_fail=self._fail)
 
     def _show(self, reports):
+        self._reports = reports
         names = setting(self.db, "my_characters") or {}
         self.table.setRowCount(len(reports))
         files = sum(r.files for r in reports)
@@ -67,6 +72,26 @@ class LogReportDialog(QDialog):
         if bad:
             extra = "\n".join(["", f"{len(bad)} file(s) whose layout wasn't recognised:"] + bad[:200])
             self.details.setPlainText(self.details.toPlainText() + extra)
+
+    def _show_files(self):
+        rows = {i.row() for i in self.table.selectedIndexes()}
+        if not rows:
+            return
+        r = self._reports[min(rows)]
+        lines = [f"{r.folder}: {r.files} file(s), sorted by name. If low-numbered files hold newer "
+                 "dates than high-numbered ones, the game has been writing over older files.", ""]
+        lines.append(f"{'File':<16}{'Saved':<18}{'First line':<18}{'Last line':<18}Lines")
+        fmt = "%Y-%m-%d %H:%M"
+        for name, first, last, n, mt in sorted(r.file_list or []):
+            lines.append(f"{name:<16}{datetime.fromtimestamp(mt).strftime(fmt):<18}"
+                         f"{datetime.fromtimestamp(first).strftime(fmt):<18}"
+                         f"{datetime.fromtimestamp(last).strftime(fmt):<18}{n:,}")
+        lines += [f"{n:<16}(layout not recognised)" for n in r.unreadable or []]
+        self.details.setPlainText("\n".join(lines))
+        font = self.details.font()
+        font.setFamily("Consolas")
+        font.setStyleHint(font.StyleHint.Monospace)
+        self.details.setFont(font)
 
     def _fail(self, msg):
         self.info.setText(f"Couldn't read the log folder: {msg}")

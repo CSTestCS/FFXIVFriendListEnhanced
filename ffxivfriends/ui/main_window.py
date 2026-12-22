@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHeaderView,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
     QSystemTrayIcon, QTableWidget, QTableWidgetItem, QTableWidgetSelectionRange, QToolBar, QVBoxLayout, QWidget,
 )
@@ -90,7 +90,15 @@ class MainWindow(QMainWindow):
 
         self.tray = QSystemTrayIcon(icon or QIcon(), self)
         self.tray.setToolTip("FFXIV Friend List Enhanced")
-        self.tray.activated.connect(lambda *_: (self.showNormal(), self.activateWindow()))
+        self.tray.activated.connect(self._tray_activated)
+        tray_menu = QMenu(self)
+        tray_menu.addAction("Open FFXIV Friend List", self.bring_to_front)
+        tray_menu.addAction("Scan chat logs now", self.poll_chatlogs)
+        tray_menu.addSeparator()
+        tray_menu.addAction("Quit", self.quit_app)
+        self.tray.setContextMenu(tray_menu)
+        self._quitting = False
+        self._told_about_tray = False
         self.tray.messageClicked.connect(self.open_inbox)
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
@@ -692,7 +700,7 @@ class MainWindow(QMainWindow):
         self._chatlog_busy = True
         self._update_status("Scanning chat logs…")
         game_dir = setting(self.db, "game_dir") or None
-        friends_only = setting(self.db, "chatlog_friends_only")
+        friends_only = not setting(self.db, "chatlog_keep_all")
         auto = AutoAdd(enabled=setting(self.db, "auto_add_enabled"), groups=setting(self.db, "auto_add_groups"))
 
         self._scan_started = time.time()
@@ -778,10 +786,36 @@ class MainWindow(QMainWindow):
     def show_help(self):
         QMessageBox.information(self, "How it works", HELP_TEXT)
 
+    def bring_to_front(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self.bring_to_front()
+
+    def quit_app(self):
+        self._quitting = True
+        self.close()
+
     def closeEvent(self, e):
+        if (not self._quitting and setting(self.db, "close_to_tray") and self.tray.isVisible()
+                and setting(self.db, "chatlog_enabled")):
+            # Keep reading chat logs in the background: the game overwrites them next session.
+            e.ignore()
+            self.hide()
+            if not self._told_about_tray:
+                self._told_about_tray = True
+                self.tray.showMessage("Still saving your chat logs",
+                                      "FFXIV Friend List keeps running in the tray. Right-click the icon > Quit "
+                                      "to exit.", QSystemTrayIcon.Information, 5000)
+            return
         self.detail.show_friend(None)  # flush pending note edits
         self.tray.hide()
         super().closeEvent(e)
+        QApplication.instance().quit()
+
 
 
 HELP_TEXT = """\

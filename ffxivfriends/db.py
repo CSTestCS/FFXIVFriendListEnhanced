@@ -76,9 +76,13 @@ CREATE TABLE IF NOT EXISTS messages (
     text TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT '',
     source_ref TEXT NOT NULL DEFAULT '',
-    hash TEXT NOT NULL UNIQUE
+    hash TEXT NOT NULL UNIQUE,
+    sender_name TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    partner TEXT NOT NULL DEFAULT '' COLLATE NOCASE
 );
 CREATE INDEX IF NOT EXISTS messages_friend ON messages(friend_id, ts);
+CREATE INDEX IF NOT EXISTS messages_sender_name ON messages(sender_name);
+CREATE INDEX IF NOT EXISTS messages_partner ON messages(partner);
 
 CREATE TABLE IF NOT EXISTS screenshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -196,6 +200,8 @@ class Message:
     text: str = ""
     source: str = ""
     source_ref: str = ""
+    sender_name: str = ""  # "First Last" of the sender (filled in automatically)
+    partner: str = ""      # for your own lines: who you were talking to
 
 
 def message_hash(ts: float, channel: str, sender: str, text: str, source: str) -> str:
@@ -242,9 +248,7 @@ class Database:
     def _migrate(self) -> None:
         """Add columns introduced after the first release to existing databases."""
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(friends)").fetchall()}
-        if not cols:
-            return  # fresh database; SCHEMA creates everything
-        for col, ddl in [
+        for col, ddl in [] if not cols else [  # fresh database: SCHEMA creates everything
             ("met_as", "TEXT NOT NULL DEFAULT ''"),
             ("met_via", "TEXT NOT NULL DEFAULT ''"),
             ("met_at", "REAL NOT NULL DEFAULT 0"),
@@ -252,6 +256,15 @@ class Database:
         ]:
             if col not in cols:
                 self.conn.execute(f"ALTER TABLE friends ADD COLUMN {col} {ddl}")
+        mcols = {r[1] for r in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if mcols and "sender_name" not in mcols:
+            from .names import extract_name
+
+            self.conn.execute("ALTER TABLE messages ADD COLUMN sender_name TEXT NOT NULL DEFAULT '' COLLATE NOCASE")
+            self.conn.execute("ALTER TABLE messages ADD COLUMN partner TEXT NOT NULL DEFAULT '' COLLATE NOCASE")
+            rows = self.conn.execute("SELECT id, sender FROM messages").fetchall()
+            self.conn.executemany("UPDATE messages SET sender_name=? WHERE id=?",
+                                  [(extract_name(r[1]), r[0]) for r in rows])
         self._commit()
 
     # ------------------------------------------------------------ settings
@@ -414,15 +427,22 @@ class Database:
     # ------------------------------------------------------------ messages
     def add_messages(self, msgs: list[Message]) -> int:
         """Insert messages, ignoring duplicates. Returns number inserted."""
+        from .names import extract_name
+
         added = 0
         with self._lock:
             for m in msgs:
                 h = message_hash(m.ts, m.channel, m.sender, m.text, m.source)
                 cur = self.conn.execute(
-                    "INSERT OR IGNORE INTO messages(friend_id, ts, channel, sender, text, source, source_ref, hash)"
-                    " VALUES(?,?,?,?,?,?,?,?)",
-                    (m.friend_id, m.ts, m.channel, m.sender, m.text, m.source, m.source_ref, h),
+                    "INSERT OR IGNORE INTO messages(friend_id, ts, channel, sender, text, source, source_ref, hash,"
+                    " sender_name, partner) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (m.friend_id, m.ts, m.channel, m.sender, m.text, m.source, m.source_ref, h,
+                     m.sender_name or extract_name(m.sender), m.partner),
                 )
+                if cur.rowcount == 0 and m.friend_id is not None:
+                    # already stored without a friend (e.g. read before you added them): link it now
+                    self.conn.execute("UPDATE messages SET friend_id=? WHERE hash=? AND friend_id IS NULL",
+                                      (m.friend_id, h))
                 added += cur.rowcount
             self._commit()
         return added
@@ -446,21 +466,21 @@ class Database:
             self._commit()
 
     def relink_messages(self) -> int:
-        """Attach unassigned messages whose sender matches a friend's name."""
-        from .names import extract_name
-
-        friends = self.list_friends()
-        by_name: dict[str, int] = {}
-        for f in friends:
-            by_name.setdefault(f.name.lower(), f.id)
+        """Attach unassigned messages to friends: their own lines (by sender name)
+        and your replies to them (by conversation partner)."""
         changed = 0
+        seen: set[str] = set()
         with self._lock:
-            rows = self.conn.execute("SELECT id, sender FROM messages WHERE friend_id IS NULL").fetchall()
-            for r in rows:
-                fid = by_name.get(extract_name(r["sender"]).lower())
-                if fid:
-                    self.conn.execute("UPDATE messages SET friend_id=? WHERE id=?", (fid, r["id"]))
-                    changed += 1
+            for f in self.list_friends():
+                key = f.name.lower()
+                if key in seen:
+                    continue  # same name on several worlds: first one wins
+                seen.add(key)
+                cur = self.conn.execute(
+                    "UPDATE messages SET friend_id=? WHERE friend_id IS NULL AND (sender_name=? OR partner=?)",
+                    (f.id, f.name, f.name),
+                )
+                changed += cur.rowcount
             self._commit()
         return changed
 

@@ -408,3 +408,61 @@ def test_folder_reports(tmp_path):
     [r] = chatlog.folder_reports(tmp_path)
     assert (r.files, r.readable, r.lines, r.first_ts, r.last_ts) == (3, 2, 3, 1600000000, 1700000050)
     assert r.unreadable == ["00000009.log"]
+
+
+def test_friend_added_later_gets_full_history(db, tmp_path):
+    _write_logs(tmp_path, "FFXIV_CHR01", [[
+        (1700000000, 0x0A, "Main Char", "hey, nice glam"),
+        (1700000010, 0x0A, "Later Friend", "thank you!", "Siren"),
+        (1700000020, 0x0A, "Main Char", "where's the hat from?"),
+        (1700000030, 0x0D, "Later Friend", "add me!", "Siren"),
+        (1700000040, 0x0C, "Later Friend", "done :)", "Siren"),
+        (1700000050, 0x0B, "Loud Seller", "WTS", "Siren"),
+    ]])
+    # read with auto-add off and the default "keep everyone's lines"
+    scan_chat_logs(db, str(tmp_path), friends_only=False, auto_add=AutoAdd(enabled=False))
+    assert db.list_friends() == []
+    f = db.add_friend("Later Friend", "Siren")  # e.g. added by hand weeks later
+    assert [m.text for m in db.messages_for(f.id)] == [
+        "hey, nice glam", "thank you!", "where's the hat from?", "add me!", "done :)"]
+    with db._lock:
+        assert db.conn.execute("SELECT COUNT(*) FROM messages WHERE sender_name='Loud Seller'").fetchone()[0] == 0
+
+
+def test_overwritten_log_files_keep_old_history(db, tmp_path):
+    """The game reuses 00000000.log every session; earlier contents must survive in the app."""
+    f = db.add_friend("Daily Friend", "Siren")
+    d = tmp_path / "FFXIV_CHR01" / "log"
+    d.mkdir(parents=True)
+    p = d / "00000000.log"
+    p.write_bytes(chatlog.build_log_bytes([(1700000000, 0x18, "Daily Friend", "monday", "Siren")]))
+    os.utime(p, (1700000000, 1700000000))
+    scan_chat_logs(db, str(tmp_path), friends_only=False)
+    p.write_bytes(chatlog.build_log_bytes([(1700090000, 0x18, "Daily Friend", "tuesday", "Siren")]))
+    os.utime(p, (1700090000, 1700090000))
+    scan_chat_logs(db, str(tmp_path), friends_only=False)
+    assert [m.text for m in db.messages_for(f.id)] == ["monday", "tuesday"]
+
+
+def test_migrates_old_messages_table(tmp_path):
+    import sqlite3
+
+    from ffxivfriends import db as dbmod
+
+    old = dbmod.SCHEMA.replace(""",
+    sender_name TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    partner TEXT NOT NULL DEFAULT '' COLLATE NOCASE
+);""", "\n);").replace("CREATE INDEX IF NOT EXISTS messages_sender_name ON messages(sender_name);", "").replace(
+        "CREATE INDEX IF NOT EXISTS messages_partner ON messages(partner);", "")
+    assert "sender_name" not in old
+    p = tmp_path / "old_msgs.sqlite3"
+    con = sqlite3.connect(p)
+    con.executescript(old)
+    con.execute("INSERT INTO messages(friend_id, ts, channel, sender, text, source, hash) "
+                "VALUES (NULL, 1700000000, 'Say', 'Old PalSiren', 'from v1', 'chatlog', 'h1')")
+    con.commit()
+    con.close()
+    d = Database(p)
+    f = d.add_friend("Old Pal", "Siren")
+    assert [m.text for m in d.messages_for(f.id)] == ["from v1"]
+    d.close()

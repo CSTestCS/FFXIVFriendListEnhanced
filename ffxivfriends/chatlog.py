@@ -418,6 +418,7 @@ class FolderReport:
     first_ts: int = 0
     last_ts: int = 0
     unreadable: list[str] | None = None
+    file_list: list[tuple[str, int, int, int, float]] | None = None  # name, first ts, last ts, lines, mtime
 
 
 def time_range(data: bytes) -> tuple[int, int, int] | None:
@@ -443,15 +444,18 @@ def folder_reports(game_dir: str | os.PathLike | None = None) -> list[FolderRepo
     """Summarise every character's log folder (for the "Chat log report" window)."""
     reports: dict[str, FolderReport] = {}
     for path in find_log_files(game_dir):
-        r = reports.setdefault(character_folder(path), FolderReport(character_folder(path), unreadable=[]))
+        r = reports.setdefault(character_folder(path),
+                               FolderReport(character_folder(path), unreadable=[], file_list=[]))
         r.files += 1
         try:
             rng = time_range(path.read_bytes())
+            mt = path.stat().st_mtime
         except OSError:
-            rng = None
+            rng, mt = None, 0.0
         if rng is None:
             r.unreadable.append(path.name)
             continue
+        r.file_list.append((path.name, rng[0], rng[1], rng[2], mt))
         r.readable += 1
         r.lines += rng[2]
         r.first_ts = min(r.first_ts or rng[0], rng[0])

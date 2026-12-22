@@ -82,6 +82,12 @@ on your list. Two caveats:
   characters share that name, you pick the right one with right-click → *Link to a different Lodestone
   character*. Busy public channels (Say, Shout, Novice Network) are off by default so a trip to Limsa
   doesn't add 200 strangers. Removed players are never re-added, and you can undo that in Settings.
+- **FFXIV doesn't keep old chat logs.** Every session it starts writing at `00000000.log` again and
+  overwrites the previous session's files. Only higher-numbered files left over from longer sessions
+  survive, which is why the file dates go back years while most of the history is gone. The app keeps
+  everything it reads, including conversations with people not on your list yet, so they come along if
+  you add them later. **Keep the app running while you play:** turn on *Settings → Start with Windows*.
+  Closing the window leaves it in the tray (right-click the tray icon → Quit to exit).
 - **All your logs are read**, including every character folder and every file back to your first one. The
   first import of years of logs can take a few minutes; the status bar shows progress and friends appear
   as they're found. **Log report** in the toolbar lists each character folder with how many files were

@@ -11,6 +11,9 @@ from PySide6.QtWidgets import QApplication
 from .db import Database
 
 
+INSTANCE_KEY = "FFXIVFriendListEnhanced-single-instance"
+
+
 def resource(rel: str) -> str:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     return str(base / rel)
@@ -84,6 +87,18 @@ def main() -> int:
         except Exception:
             pass
     app = QApplication(sys.argv)
+    from PySide6.QtNetwork import QLocalServer, QLocalSocket
+
+    # Only one copy at a time (it may already be running in the tray).
+    sock = QLocalSocket()
+    sock.connectToServer(INSTANCE_KEY)
+    if sock.waitForConnected(300):
+        sock.write(b"show")
+        sock.waitForBytesWritten(300)
+        return 0
+    QLocalServer.removeServer(INSTANCE_KEY)
+    server = QLocalServer()
+    server.listen(INSTANCE_KEY)
     app.setApplicationName("FFXIV Friend List Enhanced")
     app.setStyle("Fusion")
     app.setPalette(dark_palette())
@@ -94,7 +109,21 @@ def main() -> int:
 
     db = Database()
     win = MainWindow(db, icon)
-    win.show()
+    app.setQuitOnLastWindowClosed(False)  # the tray keeps running; Quit is in the tray menu
+    from PySide6.QtWidgets import QSystemTrayIcon
+
+    if "--minimized" in sys.argv and QSystemTrayIcon.isSystemTrayAvailable():
+        pass  # started with Windows: stay in the tray
+    else:
+        win.show()
+
+    def other_instance():
+        conn = server.nextPendingConnection()
+        if conn is not None:
+            conn.waitForReadyRead(200)
+            win.bring_to_front()
+
+    server.newConnection.connect(other_instance)
     code = app.exec()
     db.close()
     return code
