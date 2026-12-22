@@ -22,10 +22,16 @@ It **never reads game memory, injects code, or touches network traffic**. It use
 
   The app remembers where your chat and friend-list boxes go, so later screenshots only need one click.
 - **Automatic chat log import** (see below). Conversations with friends are collected without screenshots.
+- **Auto-add players you meet.** Anyone who talks with you in Tell, Party, Alliance, Free Company or
+  Linkshells (you choose the channels) is added to the list with their home world, and looked up on the
+  Lodestone.
+- **"Met as".** Every friend shows which of *your* characters you were playing when you first met, the
+  channel you met in, and the date. For example: "Met as Kae Yoshi via Party on 2026-03-14".
 - **Filters:** search (name, notes, tags, FC, location), status, data center, world, tag, Free Company,
-  favorites, has notes, has conversations, and missing Lodestone data.
-- **Sorting:** name, online status, last seen, recently added, world, data center, Free Company, level,
-  and most messages. You can also click a column header to sort.
+  **met as**, **met via**, added by me or auto-added, favorites, has notes, has conversations, and missing
+  Lodestone data.
+- **Sorting:** name, online status, last seen, recently added, first met, met as, world, data center,
+  Free Company, level, and most messages. You can also click a column header to sort.
 - **Exports:** conversations to `.txt`, and the friend list to `.csv`.
 
 ## Getting the .exe
@@ -68,6 +74,14 @@ on your list. Two caveats:
 
 - The game writes these files **in batches**, not live. New messages can show up some time later; at the
   latest they appear after you log out.
+- **Auto-add and "Met as".** FFXIV keeps one log folder per character, so the app knows which of your
+  characters each conversation came from. It works out each folder's character name by itself: your
+  own name appears as plain text, while other players' names are links. You can correct the name in
+  *Settings → Your characters*. Player links also carry the player's home world. For people on your own
+  world the link may have no world, so the Lodestone lookup searches by name instead. If several
+  characters share that name, you pick the right one with right-click → *Link to a different Lodestone
+  character*. Busy public channels (Say, Shout, Novice Network) are off by default so a trip to Limsa
+  doesn't add 200 strangers. Removed players are never re-added, and you can undo that in Settings.
 - The file format isn't officially documented. The parser follows community documentation and checks the
   file structure for consistency, but if a patch changes the format, use screenshots until the app is updated.
 

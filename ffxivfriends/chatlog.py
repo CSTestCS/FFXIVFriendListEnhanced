@@ -65,6 +65,30 @@ CONVERSATION_TYPES = {
 STATUS_TYPES = {0x03, 0x39, 0x3A, 0x46, 0x4E, 0x18}
 
 
+# Channel groups for "how did I meet this person" and the auto-add settings.
+CHANNEL_GROUPS: dict[str, set[int]] = {
+    "Tell": {0x0C, 0x0D},
+    "Party": {0x0E, 0x20},
+    "Alliance": {0x0F},
+    "Free Company": {0x18},
+    "Linkshell": set(range(0x10, 0x18)),
+    "Cross-world Linkshell": {0x25, *range(0x65, 0x6C)},
+    "Say": {0x0A},
+    "Shout / Yell": {0x0B, 0x1E},
+    "Novice Network": {0x1B},
+    "PvP Team": {0x24},
+    "Emote": {0x1C, 0x1D},
+}
+DEFAULT_MEET_GROUPS = ["Tell", "Party", "Alliance", "Free Company", "Linkshell", "Cross-world Linkshell"]
+
+
+def channel_group(ctype: int) -> str:
+    for name, types in CHANNEL_GROUPS.items():
+        if ctype in types:
+            return name
+    return ""
+
+
 @dataclass
 class ChatEntry:
     ts: int
@@ -72,6 +96,8 @@ class ChatEntry:
     flags: int
     sender: str
     text: str
+    sender_world: str = ""   # from the player link, when present
+    linked: bool = False     # sender was a clickable player link (i.e. not you)
 
     @property
     def channel(self) -> str:
@@ -127,6 +153,55 @@ def decode_sestring(buf: bytes) -> str:
     return "".join(ch for ch in text if not ("\ue000" <= ch <= "\uf8ff")).replace("\ufffd", "")
 
 
+def _skip_payload(buf: bytes, i: int) -> int:
+    """i points at 0x02; return the index just after the payload."""
+    length, j = _read_packed_int(buf, i + 2)
+    end = j + max(length, 0)
+    return end + 1 if end < len(buf) and buf[end] == 0x03 else end
+
+
+def _split_sender(body: bytes) -> tuple[bytes, bytes] | None:
+    """Split at the first 0x1F that is not inside a payload."""
+    i = 0
+    while i < len(body):
+        if body[i] == 0x02 and i + 2 < len(body):
+            try:
+                i = _skip_payload(body, i)
+            except IndexError:
+                return None
+            continue
+        if body[i] == 0x1F:
+            return body[:i], body[i + 1:]
+        i += 1
+    return None
+
+
+def player_link(buf: bytes) -> tuple[str, str] | None:
+    """Find a player link payload (0x02 0x27 ... type 0x01) -> (name, world)."""
+    from .worlds import ID_TO_WORLD
+
+    i = 0
+    while i < len(buf):
+        if buf[i] == 0x02 and i + 2 < len(buf):
+            ptype = buf[i + 1]
+            try:
+                length, j = _read_packed_int(buf, i + 2)
+                body = buf[j:j + length]
+                if ptype == 0x27 and body and body[0] == 0x01:
+                    k = 2  # embedded-info type (PlayerName), unknown byte
+                    world_id, k = _read_packed_int(body, k)
+                    k += 2  # two unknown bytes
+                    name_len, k = _read_packed_int(body, k)
+                    name = body[k:k + name_len].decode("utf-8", "replace")
+                    return name, ID_TO_WORLD.get(world_id, "")
+                i = _skip_payload(buf, i)
+            except IndexError:
+                return None
+            continue
+        i += 1
+    return None
+
+
 def _parse_entry(raw: bytes) -> ChatEntry | None:
     if len(raw) < 8:
         return None
@@ -136,12 +211,21 @@ def _parse_entry(raw: bytes) -> ChatEntry | None:
     k = 0
     while k < len(body) and k < 8 and body[k] < 0x20 and body[k] not in (0x02, 0x1F):
         k += 1
-    text = decode_sestring(body[k:])
-    if "\x1f" in text:
-        sender, msg = text.split("\x1f", 1)
+    body = body[k:]
+    split = _split_sender(body)
+    if split is None:
+        sender_b, msg_b = b"", body
     else:
-        sender, msg = "", text
-    return ChatEntry(ts=ts, type=ctype, flags=flags, sender=sender.strip(), text=msg.replace("\x1f", " ").strip())
+        sender_b, msg_b = split
+    link = player_link(sender_b)
+    sender = decode_sestring(sender_b).replace("\x1f", " ").strip()
+    msg = decode_sestring(msg_b).replace("\x1f", " ").strip()
+    world = ""
+    if link:
+        world = link[1]
+        if not sender:
+            sender = link[0]
+    return ChatEntry(ts=ts, type=ctype, flags=flags, sender=sender, text=msg, sender_world=world, linked=bool(link))
 
 
 def _plausible_ts(ts: int) -> bool:
@@ -224,13 +308,56 @@ def find_log_files(game_dir: str | os.PathLike | None = None) -> list[Path]:
     return files
 
 
-def build_log_bytes(entries: list[tuple[int, int, str, str]]) -> bytes:
-    """Create a log file in the same layout (used by tests and the demo)."""
+def character_folder(log_path: str | os.PathLike) -> str:
+    """'.../FFXIV_CHR0040000123456789/log/00000001.log' -> 'FFXIV_CHR0040000123456789'."""
+    return Path(log_path).parent.parent.name
+
+
+def detect_own_name(entries: list[ChatEntry]) -> str:
+    """Guess the name of the character a log folder belongs to.
+
+    Your own lines in Say/Party/FC/... show your name as plain text, while other
+    players' names are clickable links. Tells never carry your own name.
+    """
+    from collections import Counter
+
+    from .names import extract_name, is_player_name
+
+    talk = [e for e in entries if e.type in CONVERSATION_TYPES and e.type not in (0x0C, 0x0D)]
+    unlinked = Counter(extract_name(e.sender) for e in talk if not e.linked and is_player_name(extract_name(e.sender)))
+    linked_any = any(e.linked for e in entries)
+    if unlinked and linked_any:
+        return unlinked.most_common(1)[0][0]
+    # Fallback (no link information): the most frequent speaker who never sent you a tell.
+    tellers = {extract_name(e.sender) for e in entries if e.type == 0x0D}
+    counts = Counter(extract_name(e.sender) for e in talk if is_player_name(extract_name(e.sender)))
+    for name, _n in counts.most_common():
+        if name not in tellers:
+            return name
+    return ""
+
+
+def _link_bytes(name: str, world: str) -> bytes:
+    from .worlds import WORLD_IDS
+
+    wid = WORLD_IDS[world]
+    nb = name.encode()
+    body = bytes([0x01, 0x01, wid + 1, 0x01, 0xFF, len(nb) + 1]) + nb
+    return bytes([0x02, 0x27, len(body) + 1]) + body + b"\x03"
+
+
+def build_log_bytes(entries: list[tuple]) -> bytes:
+    """Create a log file in the same layout (used by tests and the demo).
+
+    entries: (ts, type, sender, text) or (ts, type, sender, text, world) where a
+    world makes the sender a player link, like the game does for other players.
+    """
     blobs = []
-    for ts, ctype, sender, text in entries:
-        blobs.append(
-            struct.pack("<IBB", ts, ctype, 0) + b"\x00\x00\x00\x00" + sender.encode() + b"\x1f" + text.encode()
-        )
+    for ent in entries:
+        ts, ctype, sender, text = ent[:4]
+        world = ent[4] if len(ent) > 4 else ""
+        sb = (_link_bytes(sender, world) + sender.encode()) if world else sender.encode()
+        blobs.append(struct.pack("<IBB", ts, ctype, 0) + b"\x00\x00\x00\x00" + sb + b"\x1f" + text.encode())
     ends, pos = [], 0
     for bl in blobs:
         pos += len(bl)

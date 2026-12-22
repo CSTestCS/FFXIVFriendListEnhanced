@@ -58,7 +58,11 @@ CREATE TABLE IF NOT EXISTS friends (
     last_seen_source TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'unknown',
     status_at REAL NOT NULL DEFAULT 0,
-    location TEXT NOT NULL DEFAULT ''
+    location TEXT NOT NULL DEFAULT '',
+    met_as TEXT NOT NULL DEFAULT '',
+    met_via TEXT NOT NULL DEFAULT '',
+    met_at REAL NOT NULL DEFAULT 0,
+    auto_added INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS friends_name_world ON friends(name COLLATE NOCASE, world COLLATE NOCASE);
 
@@ -86,6 +90,12 @@ CREATE TABLE IF NOT EXISTS logfiles (
     path TEXT PRIMARY KEY,
     size INTEGER NOT NULL DEFAULT 0,
     mtime REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS ignored (
+    name TEXT NOT NULL COLLATE NOCASE,
+    world TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+    PRIMARY KEY (name, world)
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -130,6 +140,21 @@ class Friend:
     status: str = "unknown"
     status_at: float = 0.0
     location: str = ""
+    met_as: str = ""      # which of *your* characters you were playing
+    met_via: str = ""     # channel group: Party, Tell, Free Company, ...
+    met_at: float = 0.0   # first time they appeared in your logs
+    auto_added: int = 0   # 1 = added automatically from chat logs
+
+    @property
+    def met_text(self) -> str:
+        if not (self.met_as or self.met_via):
+            return ""
+        parts = []
+        if self.met_as:
+            parts.append(f"as {self.met_as}")
+        if self.met_via:
+            parts.append(f"via {self.met_via}")
+        return " ".join(parts)
 
     @property
     def jobs(self) -> dict[str, int]:
@@ -187,7 +212,23 @@ class Database:
         self.conn = sqlite3.connect(self.path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self._migrate()
         self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the first release to existing databases."""
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(friends)").fetchall()}
+        if not cols:
+            return  # fresh database; SCHEMA creates everything
+        for col, ddl in [
+            ("met_as", "TEXT NOT NULL DEFAULT ''"),
+            ("met_via", "TEXT NOT NULL DEFAULT ''"),
+            ("met_at", "REAL NOT NULL DEFAULT 0"),
+            ("auto_added", "INTEGER NOT NULL DEFAULT 0"),
+        ]:
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE friends ADD COLUMN {col} {ddl}")
         self.conn.commit()
 
     # ------------------------------------------------------------ settings
@@ -233,7 +274,64 @@ class Database:
                 row = self.conn.execute("SELECT * FROM friends WHERE name=? COLLATE NOCASE", (name,)).fetchone()
         return self._row_to_friend(row) if row else None
 
-    def add_friend(self, name: str, world: str, **extra) -> Friend:
+    def match_friend(self, name: str, world: str = "", friends: list[Friend] | None = None) -> Friend | None:
+        """Find the friend a chat sender refers to.
+
+        Same name + same world wins; a friend with an unknown world matches any
+        world; if the sender's world is unknown, a unique name match is used.
+        """
+        cands = [f for f in (friends if friends is not None else self.list_friends())
+                 if f.name.lower() == name.lower()]
+        if not cands:
+            return None
+        if world:
+            for f in cands:
+                if f.world.lower() == world.lower():
+                    return f
+            for f in cands:
+                if not f.world:
+                    return f
+            return None
+        return cands[0] if len(cands) == 1 else None
+
+    # ------------------------------------------------------------ ignored
+    def ignore(self, name: str, world: str = "") -> None:
+        with self._lock:
+            self.conn.execute("INSERT OR IGNORE INTO ignored(name, world) VALUES(?, ?)", (name, world or ""))
+            self.conn.commit()
+
+    def is_ignored(self, name: str, world: str = "") -> bool:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM ignored WHERE name=? AND (world=? OR world='' OR ?='')", (name, world or "", world or "")
+            ).fetchone()
+        return row is not None
+
+    def ignored_count(self) -> int:
+        with self._lock:
+            return self.conn.execute("SELECT COUNT(*) FROM ignored").fetchone()[0]
+
+    def clear_ignored(self) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM ignored")
+            self.conn.commit()
+
+    def rename_met_as(self, old: str, new: str) -> None:
+        with self._lock:
+            self.conn.execute("UPDATE friends SET met_as=? WHERE met_as=?", (new, old))
+            self.conn.commit()
+
+    def all_met_via(self) -> list[str]:
+        with self._lock:
+            rows = self.conn.execute("SELECT DISTINCT met_via FROM friends WHERE met_via != ''").fetchall()
+        return sorted((r[0] for r in rows), key=str.lower)
+
+    def all_met_as(self) -> list[str]:
+        with self._lock:
+            rows = self.conn.execute("SELECT DISTINCT met_as FROM friends WHERE met_as != ''").fetchall()
+        return sorted((r[0] for r in rows), key=str.lower)
+
+    def add_friend(self, name: str, world: str, relink: bool = True, **extra) -> Friend:
         data = {"name": name.strip(), "world": world.strip(), "added_at": time.time(), **extra}
         cols = ", ".join(data)
         qs = ", ".join("?" for _ in data)
@@ -242,7 +340,8 @@ class Database:
             self.conn.commit()
             fid = cur.lastrowid
         # Re-attach any previously logged messages from this person.
-        self.relink_messages()
+        if relink:
+            self.relink_messages()
         return self.get_friend(fid)
 
     def update_friend(self, friend_id: int, **values) -> None:
@@ -368,6 +467,12 @@ class Database:
             return self.conn.execute("SELECT 1 FROM screenshots WHERE path=?", (path,)).fetchone() is not None
 
     # ------------------------------------------------------------ logfiles
+    def reset_logfiles(self) -> None:
+        """Forget which chat log files were read, so the next scan reads them all again."""
+        with self._lock:
+            self.conn.execute("DELETE FROM logfiles")
+            self.conn.commit()
+
     def logfile_state(self, path: str) -> tuple[int, float]:
         with self._lock:
             row = self.conn.execute("SELECT size, mtime FROM logfiles WHERE path=?", (path,)).fetchone()

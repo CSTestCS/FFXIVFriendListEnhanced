@@ -39,3 +39,11 @@ def similar(a: str, b: str) -> float:
     from difflib import SequenceMatcher
 
     return SequenceMatcher(None, a.lower(), b.lower()).ratio()
+
+
+_FULL_NAME = re.compile(r"[A-Z][A-Za-z'\-]{1,14} [A-Z][A-Za-z'\-]{1,14}")
+
+
+def is_player_name(name: str) -> bool:
+    """True for strings shaped like an FFXIV player name ('First Last')."""
+    return bool(name) and _FULL_NAME.fullmatch(name) is not None and len(name) <= 21

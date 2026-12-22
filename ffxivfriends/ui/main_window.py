@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 from .. import __version__
 from ..chatlog import find_log_files
 from ..db import Database, Friend
-from ..ingest import list_images, scan_chat_logs
+from ..ingest import AutoAdd, list_images, scan_chat_logs
 from ..services import lodestone_fields
 from ..worlds import DATA_CENTERS, WORLD_TO_DC, data_center_for
 from .add_friend import AddFriendDialog
@@ -36,10 +36,14 @@ SORTS = [
     ("Free Company", lambda f, c: (f.fc_name.lower() or "~", f.name.lower())),
     ("Level (highest)", lambda f, c: -f.active_level),
     ("Most messages", lambda f, c: -c.msg_counts.get(f.id, 0)),
+    ("First met (newest)", lambda f, c: -(f.met_at or 0)),
+    ("First met (oldest)", lambda f, c: f.met_at or float("inf")),
+    ("Met as", lambda f, c: (f.met_as.lower() or "~", f.name.lower())),
 ]
-COLUMNS = ["★", "", "Name", "World", "Free Company", "Job", "Status", "Location", "Last seen", "Tags"]
-COLUMN_SORT = {2: "Name", 3: "World", 4: "Free Company", 5: "Level (highest)", 6: "Status (online first)",
-               8: "Last seen"}
+COLUMNS = ["★", "", "Name", "World", "Met", "Free Company", "Job", "Status", "Location", "Last seen", "Tags"]
+COLUMN_SORT = {2: "Name", 3: "World", 4: "Met as", 5: "Free Company", 6: "Level (highest)",
+               7: "Status (online first)", 9: "Last seen"}
+STATUS_COL = 7
 
 
 class MainWindow(QMainWindow):
@@ -153,6 +157,10 @@ class MainWindow(QMainWindow):
         self.f_world = QComboBox()
         self.f_tag = QComboBox()
         self.f_fc = QComboBox()
+        self.f_met_as = QComboBox()
+        self.f_met_via = QComboBox()
+        self.f_added = QComboBox()
+        self.f_added.addItems(["Any", "Added by me", "Auto-added from chat logs"])
         self.f_fav = QCheckBox("Favorites only")
         self.f_notes = QCheckBox("Has notes")
         self.f_msgs = QCheckBox("Has conversations")
@@ -162,10 +170,13 @@ class MainWindow(QMainWindow):
         form.addRow("World", self.f_world)
         form.addRow("Tag", self.f_tag)
         form.addRow("Free Co.", self.f_fc)
+        form.addRow("Met as", self.f_met_as)
+        form.addRow("Met via", self.f_met_via)
+        form.addRow("Added", self.f_added)
         for cb in (self.f_fav, self.f_notes, self.f_msgs, self.f_nolode):
             form.addRow(cb)
             cb.toggled.connect(self.refresh_table)
-        for c in (self.f_status, self.f_world, self.f_tag, self.f_fc):
+        for c in (self.f_status, self.f_world, self.f_tag, self.f_fc, self.f_met_as, self.f_met_via, self.f_added):
             c.currentIndexChanged.connect(self.refresh_table)
         self.f_dc.currentIndexChanged.connect(self._dc_changed)
         lay.addWidget(g)
@@ -206,7 +217,7 @@ class MainWindow(QMainWindow):
         h.setSectionResizeMode(QHeaderView.Interactive)
         h.setStretchLastSection(True)
         h.sectionClicked.connect(self._header_clicked)
-        for i, w in enumerate([28, 44, 170, 100, 140, 110, 110, 160, 90, 120]):
+        for i, w in enumerate([28, 44, 150, 90, 200, 130, 100, 95, 150, 85, 110]):
             t.setColumnWidth(i, w)
         t.itemSelectionChanged.connect(self._selection_changed)
         t.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -225,6 +236,8 @@ class MainWindow(QMainWindow):
         self.msg_counts = {f.id: self.db.message_count(f.id) for f in self.friends}
         self._fill_combo(self.f_tag, self.db.all_tags())
         self._fill_combo(self.f_fc, sorted({f.fc_name for f in self.friends if f.fc_name}, key=str.lower))
+        self._fill_combo(self.f_met_as, self.db.all_met_as())
+        self._fill_combo(self.f_met_via, self.db.all_met_via())
         self._dc_changed(refresh=False)
         self.refresh_table(select=sel)
         self.update_inbox()
@@ -248,7 +261,8 @@ class MainWindow(QMainWindow):
             self.refresh_table()
 
     def clear_filters(self):
-        for w in (self.f_status, self.f_dc, self.f_world, self.f_tag, self.f_fc):
+        for w in (self.f_status, self.f_dc, self.f_world, self.f_tag, self.f_fc, self.f_met_as, self.f_met_via,
+                  self.f_added):
             w.setCurrentIndex(0)
         for cb in (self.f_fav, self.f_notes, self.f_msgs, self.f_nolode):
             cb.setChecked(False)
@@ -263,7 +277,8 @@ class MainWindow(QMainWindow):
         out = []
         for f in self.friends:
             es = effective_status(f, self.timeout)
-            if q and not any(q in s.lower() for s in (f.name, f.notes, f.tags, f.fc_name, f.world, f.location)):
+            if q and not any(q in s.lower() for s in (f.name, f.notes, f.tags, f.fc_name, f.world, f.location,
+                                                       f.met_as)):
                 continue
             if st == "Online now" and es != "online":
                 continue
@@ -284,6 +299,15 @@ class MainWindow(QMainWindow):
             if tag != "Any" and tag.lower() not in [t.lower() for t in f.tag_list]:
                 continue
             if fc != "Any" and f.fc_name != fc:
+                continue
+            if self.f_met_as.currentText() != "Any" and f.met_as != self.f_met_as.currentText():
+                continue
+            if self.f_met_via.currentText() != "Any" and f.met_via != self.f_met_via.currentText():
+                continue
+            added = self.f_added.currentText()
+            if added == "Added by me" and f.auto_added:
+                continue
+            if added == "Auto-added from chat logs" and not f.auto_added:
                 continue
             if self.f_fav.isChecked() and not f.favorite:
                 continue
@@ -324,7 +348,8 @@ class MainWindow(QMainWindow):
             job = f"{f.active_job} {f.active_level}".strip() if f.active_level else ""
             status = {"online": "● Online", "recent": f"◐ {ago(f.status_at)}", "offline": "○ Offline",
                       "unknown": "—"}[es]
-            vals = ["★" if f.favorite else "☆", "", f.name, f.world, f.fc_name, job, status,
+            met = " · ".join(x for x in (f.met_as, f.met_via) if x)
+            vals = ["★" if f.favorite else "☆", "", f.name, f.world, met, f.fc_name, job, status,
                     f.location if es in ("online", "recent") else "", ago(f.last_seen_at) if f.last_seen_at else "",
                     f.tags]
             for c, v in enumerate(vals):
@@ -341,7 +366,12 @@ class MainWindow(QMainWindow):
                         it.setToolTip(f"Lodestone: {f.lodestone_error}")
                     elif f.title:
                         it.setToolTip(f.title)
-                if c == 6:
+                if c == 4 and f.met_at:
+                    it.setToolTip(f"First met {time.strftime('%Y-%m-%d %H:%M', time.localtime(f.met_at))}"
+                                  + (" (added automatically from chat logs)" if f.auto_added else ""))
+                if c == 2 and f.auto_added:
+                    it.setForeground(QColor("#9fb8d8"))
+                if c == STATUS_COL:
                     it.setForeground(QColor(STATUS_COLOR[es]))
                 t.setItem(r, c, it)
         t.blockSignals(False)
@@ -374,6 +404,8 @@ class MainWindow(QMainWindow):
         self._thumbs.clear()
         self.friends = self.db.list_friends()
         self._fill_combo(self.f_tag, self.db.all_tags())
+        self._fill_combo(self.f_met_as, self.db.all_met_as())
+        self._fill_combo(self.f_met_via, self.db.all_met_via())
         self.refresh_table()
         f = self.db.get_friend(fid)
         if f and self.detail.friend and self.detail.friend.id == fid:
@@ -415,6 +447,9 @@ class MainWindow(QMainWindow):
         a_link = menu.addAction("Link to a different Lodestone character…") if one else None
         a_edit = menu.addAction("Edit name / world…") if one else None
         a_tag = menu.addAction("Add tag to selected…")
+        a_keep = None
+        if any(self.db.get_friend(i).auto_added for i in ids):
+            a_keep = menu.addAction("Mark as added by me (keep)")
         menu.addSeparator()
         a_del = menu.addAction(f"Remove {len(ids)} friend(s)")
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
@@ -453,11 +488,18 @@ class MainWindow(QMainWindow):
                 self.reload()
                 if self.detail.friend:
                     self.detail.show_friend(self.db.get_friend(self.detail.friend.id), self.timeout)
+        elif a_keep is not None and chosen == a_keep:
+            for fid in ids:
+                self.db.update_friend(fid, auto_added=0)
+            self.reload()
         elif chosen == a_del:
             names = ", ".join(self.db.get_friend(i).name for i in ids[:5]) + ("…" if len(ids) > 5 else "")
             if QMessageBox.question(self, "Remove", f"Remove {names}?\nTheir notes are deleted; logged "
-                                    "conversations are kept but unlinked.") == QMessageBox.Yes:
+                                    "conversations are kept but unlinked.\nThey won't be auto-added from chat "
+                                    "logs again (undo in Settings).") == QMessageBox.Yes:
                 for fid in ids:
+                    fr = self.db.get_friend(fid)
+                    self.db.ignore(fr.name, fr.world)
                     self.db.delete_friend(fid)
                 self.detail.show_friend(None)
                 self.reload(keep_selection=False)
@@ -627,7 +669,10 @@ class MainWindow(QMainWindow):
                 "Documents\\My Games\\FINAL FANTASY XIV - A Realm Reborn\\FFXIV_CHR…\\log\n\n"
                 "It only reads files on your disk; it never touches the game. The game writes these "
                 "files in batches, so new messages can take a while to appear (at the latest when "
-                "you log out).")
+                "you log out).\n\n"
+                "Players who talk with you in Tell, Party, Alliance, Free Company and Linkshells are added "
+                "to your list automatically, with which of your characters you met them as. You can "
+                "change the channels or turn this off in Settings.")
         self.db.set_setting("chatlog_enabled", on)
         self.apply_settings()
 
@@ -638,15 +683,24 @@ class MainWindow(QMainWindow):
         self._update_status("Scanning chat logs…")
         game_dir = setting(self.db, "game_dir") or None
         friends_only = setting(self.db, "chatlog_friends_only")
+        auto = AutoAdd(enabled=setting(self.db, "auto_add_enabled"), groups=setting(self.db, "auto_add_groups"))
 
         def done(res):
             self._chatlog_busy = False
-            files, added, status = res
-            if files == 0 and not find_log_files(game_dir):
+            new = res.new_friend_ids
+            if res.files == 0 and not find_log_files(game_dir):
                 self.statusBar().showMessage("No FFXIV chat log files found - check the folder in Settings.", 8000)
-            elif added or status:
-                self.statusBar().showMessage(f"Chat logs: {added} new message(s), {status} status update(s).", 8000)
+            elif res.messages or res.status_updates or new:
+                msg = f"Chat logs: {res.messages} new message(s), {res.status_updates} status update(s)"
+                if new:
+                    msg += f", {len(new)} player(s) added"
+                self.statusBar().showMessage(msg + ".", 10000)
                 self._after_import()
+                if new and self.tray.isVisible():
+                    self.tray.showMessage("New players added", f"{len(new)} player(s) you met were added from "
+                                          "your chat logs.", QSystemTrayIcon.Information, 4000)
+                if new and setting(self.db, "auto_add_lodestone"):
+                    self.queue_refresh(new)
             self._update_status()
 
         def fail(msg):
@@ -654,7 +708,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Chat log scan failed: {msg}", 8000)
             self._update_status()
 
-        run_job(scan_chat_logs, self.db, game_dir, friends_only, on_done=done, on_fail=fail)
+        run_job(scan_chat_logs, self.db, game_dir, friends_only, auto, on_done=done, on_fail=fail)
 
     # ------------------------------------------------------------ misc
     def _update_status(self, busy: str = ""):
@@ -668,12 +722,15 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText("   |   ".join(parts))
 
     def open_settings(self):
-        if SettingsDialog(self.db, self).exec():
+        dlg = SettingsDialog(self.db, self)
+        if dlg.exec():
             was_on = self.ss_timer.isActive()
             if setting(self.db, "screenshot_logging") and not was_on:
                 self.toggle_screenshot_logging(True)
             self.apply_settings()
-            self.refresh_table()
+            self.reload()
+            if dlg.rescan_requested and setting(self.db, "chatlog_enabled"):
+                self.poll_chatlogs()
 
     def export_csv(self):
         path, _ = QFileDialog.getSaveFileName(self, "Export friends", "ffxiv_friends.csv", "CSV (*.csv)")
@@ -712,6 +769,12 @@ remembered, so later screenshots only need one click.<br><br>
 FFXIV saves your chat history itself in <i>Documents\\My Games\\FINAL FANTASY XIV - A Realm Reborn\\FFXIV_CHR…\\log</i>.
 Turn on <i>Chat log import</i> and conversations from your friends are added automatically
 (with a delay, because the game writes these files in batches).<br><br>
+
+<b>Auto-added players and "Met as"</b><br>
+Players who talk with you in the channels chosen in Settings (Tell, Party, FC, Linkshells… by default) are
+added automatically. The <i>Met</i> column shows which of your characters you were playing and the channel
+where you first met. Use the <i>Met as</i>, <i>Met via</i> and <i>Added</i> filters to review them. Removed players
+are not added again.<br><br>
 
 <b>Online status</b><br>
 Square Enix doesn't publish online status. The app infers it from: friends talking in chat logs/screenshots,

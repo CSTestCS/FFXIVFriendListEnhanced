@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .. import chatlog, ocr
@@ -14,6 +16,9 @@ DEFAULTS = {
     "screenshot_open_immediately": False,
     "chatlog_enabled": False,
     "chatlog_friends_only": True,
+    "auto_add_enabled": True,
+    "auto_add_groups": list(chatlog.DEFAULT_MEET_GROUPS),
+    "auto_add_lodestone": True,
     "chatlog_interval": 60,
     "game_dir": "",
     "ocr_engine": "auto",
@@ -56,7 +61,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.db = db
         self.setWindowTitle("Settings")
-        self.resize(640, 0)
+
 
         # Screenshots
         g1 = QGroupBox("Screenshot logging")
@@ -94,6 +99,70 @@ class SettingsDialog(QDialog):
         lbl.setWordWrap(True)
         f2.addRow(lbl)
 
+        rescan = QPushButton("Re-read all chat logs")
+        rescan.setToolTip("Read every log file again (e.g. after changing the auto-add channels)")
+        rescan.clicked.connect(self._rescan)
+        f2.addRow(rescan)
+        self.rescan_requested = False
+
+        # Auto-add
+        g5 = QGroupBox("Auto-add players you meet (from chat logs)")
+        f5 = QVBoxLayout(g5)
+        self.aa_on = QCheckBox("Automatically add players who talk with you to the list")
+        self.aa_on.setChecked(setting(db, "auto_add_enabled"))
+        f5.addWidget(self.aa_on)
+        f5.addWidget(QLabel("Count it as meeting someone when they talk in:"))
+        grid = QGridLayout()
+        chosen = set(setting(db, "auto_add_groups"))
+        self.aa_groups: dict[str, QCheckBox] = {}
+        for i, g in enumerate(chatlog.CHANNEL_GROUPS):
+            cb = QCheckBox(g)
+            cb.setChecked(g in chosen)
+            if g in ("Say", "Shout / Yell", "Novice Network"):
+                cb.setToolTip("Busy public channel: this can add a lot of strangers")
+            self.aa_groups[g] = cb
+            grid.addWidget(cb, i // 3, i % 3)
+        f5.addLayout(grid)
+        self.aa_lode = QCheckBox("Look up auto-added players on the Lodestone (slowly, in the background)")
+        self.aa_lode.setChecked(setting(db, "auto_add_lodestone"))
+        f5.addWidget(self.aa_lode)
+        row = QHBoxLayout()
+        self.ign_lbl = QLabel()
+        clear_ign = QPushButton("Allow removed players again")
+        clear_ign.clicked.connect(self._clear_ignored)
+        row.addWidget(self.ign_lbl, 1)
+        row.addWidget(clear_ign)
+        f5.addLayout(row)
+        self._update_ignored()
+
+        # Your characters
+        g6 = QGroupBox("Your characters (used for \"Met as\")")
+        f6 = QVBoxLayout(g6)
+        lbl6 = QLabel("FFXIV keeps one log folder per character. The name is detected automatically; "
+                      "correct it here if it's wrong.")
+        lbl6.setWordWrap(True)
+        f6.addWidget(lbl6)
+        self.chars = QTableWidget(0, 2)
+        self.chars.setHorizontalHeaderLabels(["Log folder", "Character name"])
+        self.chars.verticalHeader().hide()
+        self.chars.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.chars.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.chars.setEditTriggers(QAbstractItemView.AllEditTriggers)
+        self.chars.setMaximumHeight(130)
+        my_chars = setting(db, "my_characters") or {}
+        folders = sorted(set(my_chars) | {chatlog.character_folder(p)
+                                          for p in chatlog.find_log_files(setting(db, "game_dir") or None)})
+        self.chars.setRowCount(len(folders))
+        for r, folder in enumerate(folders):
+            it = QTableWidgetItem(folder)
+            it.setFlags(it.flags() & ~Qt.ItemIsEditable)
+            self.chars.setItem(r, 0, it)
+            self.chars.setItem(r, 1, QTableWidgetItem((my_chars.get(folder) or {}).get("name", "")))
+        if not folders:
+            f6.addWidget(QLabel("No character log folders found yet."))
+        else:
+            f6.addWidget(self.chars)
+
         # OCR
         g3 = QGroupBox("Text recognition (OCR)")
         f3 = QFormLayout(g3)
@@ -124,10 +193,17 @@ class SettingsDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.save)
         bb.rejected.connect(self.reject)
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        for g in (g1, g2, g5, g6, g3, g4):
+            il.addWidget(g)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setWidget(inner)
         lay = QVBoxLayout(self)
-        for g in (g1, g2, g3, g4):
-            lay.addWidget(g)
+        lay.addWidget(sc)
         lay.addWidget(bb)
+        self.resize(700, 860)
 
     def save(self):
         s = self.db.set_setting
@@ -142,4 +218,35 @@ class SettingsDialog(QDialog):
         s("tesseract_path", self.tess.text().strip())
         s("lodestone_refresh_days", self.refresh.value())
         s("online_timeout_minutes", self.timeout.value())
+        new_groups = [g for g, cb in self.aa_groups.items() if cb.isChecked()]
+        if (self.aa_on.isChecked() and (not setting(self.db, "auto_add_enabled")
+                                        or set(new_groups) != set(setting(self.db, "auto_add_groups")))):
+            self.rescan_requested = True  # pick up people from logs that were already read
+        s("auto_add_enabled", self.aa_on.isChecked())
+        s("auto_add_groups", new_groups)
+        s("auto_add_lodestone", self.aa_lode.isChecked())
+        my_chars = setting(self.db, "my_characters") or {}
+        for r in range(self.chars.rowCount()):
+            folder = self.chars.item(r, 0).text()
+            name = " ".join((self.chars.item(r, 1).text() if self.chars.item(r, 1) else "").split())
+            old = (my_chars.get(folder) or {}).get("name", "")
+            if name and name != old:
+                my_chars[folder] = {"name": name, "manual": True}
+                if old:
+                    self.db.rename_met_as(old, name)
+        s("my_characters", my_chars)
+        if self.rescan_requested:
+            self.db.reset_logfiles()
         self.accept()
+
+    def _rescan(self):
+        self.rescan_requested = True
+        QMessageBox.information(self, "Re-read chat logs", "All chat logs will be read again when you click OK.")
+
+    def _update_ignored(self):
+        n = self.db.ignored_count()
+        self.ign_lbl.setText(f"{n} removed player(s) won't be added again." if n else "No removed players.")
+
+    def _clear_ignored(self):
+        self.db.clear_ignored()
+        self._update_ignored()

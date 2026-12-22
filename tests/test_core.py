@@ -1,3 +1,4 @@
+import os
 import struct
 from datetime import datetime
 from pathlib import Path
@@ -7,7 +8,7 @@ import pytest
 from ffxivfriends import chatlog, lodestone
 from ffxivfriends.chatparse import group_rows, match_friend_rows, parse_chat_text
 from ffxivfriends.db import Database
-from ffxivfriends.ingest import ingest_chat_entries, save_screenshot_messages, scan_chat_logs
+from ffxivfriends.ingest import AutoAdd, ingest_chat_entries, save_screenshot_messages, scan_chat_logs
 from ffxivfriends.names import extract_name
 from ffxivfriends.ocr import OcrLine
 
@@ -92,9 +93,15 @@ def test_scan_chat_logs(db, tmp_path):
     db.add_friend("Kae Yoshi", "Gilgamesh")
     logdir = tmp_path / "FFXIV_CHR0040000000000000" / "log"
     logdir.mkdir(parents=True)
-    (logdir / "00000000.log").write_bytes(chatlog.build_log_bytes([(1700000000, 0x18, "Kae Yoshi", "o/")]))
-    assert scan_chat_logs(db, str(tmp_path)) == (1, 1, 0)
-    assert scan_chat_logs(db, str(tmp_path)) == (0, 0, 0)  # unchanged file is skipped
+    (logdir / "00000000.log").write_bytes(chatlog.build_log_bytes([
+        (1700000000, 0x18, "Kae Yoshi", "o/", "Gilgamesh"),
+        (1700000001, 0x18, "Me Myself", "hi Kae"),
+    ]))
+    r = scan_chat_logs(db, str(tmp_path))
+    assert (r.files, r.messages, r.status_updates) == (1, 1, 0)
+    assert r.characters == {"FFXIV_CHR0040000000000000": "Me Myself"}
+    r = scan_chat_logs(db, str(tmp_path))
+    assert (r.files, r.messages) == (0, 0)  # unchanged file is skipped
 
 
 # ------------------------------------------------------- screenshot OCR
@@ -158,3 +165,110 @@ def test_relink_on_add(db):
     ingest_chat_entries(db, chatlog.parse_log_bytes(data), "x.log", friends_only=False)
     f = db.add_friend("Kae Yoshi", "Gilgamesh")
     assert db.message_count(f.id) == 1
+
+
+# ------------------------------------------------------------- auto-add
+def _write_logs(root, folder, files):
+    d = root / folder / "log"
+    d.mkdir(parents=True, exist_ok=True)
+    for i, entries in enumerate(files):
+        p = d / f"{i:08d}.log"
+        p.write_bytes(chatlog.build_log_bytes(entries))
+        os.utime(p, (1700000000 + i * 100, 1700000000 + i * 100))
+
+
+def test_player_link_world():
+    data = chatlog.build_log_bytes([(1700000000, 0x0E, "Kae Yoshi", "hi", "Siren")])
+    e = chatlog.parse_log_bytes(data)[0]
+    assert (e.sender, e.sender_world, e.linked) == ("Kae Yoshi", "Siren", True)
+
+
+def test_auto_add_from_logs(db, tmp_path):
+    _write_logs(tmp_path, "FFXIV_CHR01", [[
+        (1700000000, 0x0B, "Loud Seller", "WTS stuff", "Gilgamesh"),      # shout: not a meeting
+        (1700000010, 0x0E, "Party Pal", "hello team", "Siren"),           # party: added
+        (1700000011, 0x0E, "Main Char", "hi!"),                           # you (not a link)
+        (1700000020, 0x0D, "Tell Buddy", "psst", "Faerie"),               # tell: added
+        (1700000030, 0x0E, "Main Char", "gg"),
+    ]])
+    _write_logs(tmp_path, "FFXIV_CHR02", [[
+        (1700000100, 0x18, "Alt Char", "hey FC"),
+        (1700000101, 0x18, "Fc Mate", "welcome back", "Gilgamesh"),
+        (1700000102, 0x18, "Alt Char", "ty"),
+    ]])
+    r = scan_chat_logs(db, str(tmp_path), friends_only=True, auto_add=AutoAdd(enabled=True))
+    got = {(f.name, f.world, f.met_as, f.met_via, f.auto_added) for f in db.list_friends()}
+    assert got == {
+        ("Party Pal", "Siren", "Main Char", "Party", 1),
+        ("Tell Buddy", "Faerie", "Main Char", "Tell", 1),
+        ("Fc Mate", "Gilgamesh", "Alt Char", "Free Company", 1),
+    }
+    assert len(r.new_friend_ids) == 3
+    assert sorted(db.all_met_as()) == ["Alt Char", "Main Char"]
+    pal = db.find_friend("Party Pal")
+    assert db.message_count(pal.id) == 1
+
+
+def test_auto_add_disabled_and_ignore(db, tmp_path):
+    _write_logs(tmp_path, "FFXIV_CHR01", [[
+        (1700000010, 0x0E, "Party Pal", "hello", "Siren"),
+        (1700000011, 0x0E, "Main Char", "hi"),
+    ]])
+    scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=False))
+    assert db.list_friends() == []
+    db.reset_logfiles()
+    scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True))
+    pal = db.find_friend("Party Pal")
+    db.delete_friend(pal.id)
+    db.ignore("Party Pal", "Siren")
+    db.reset_logfiles()
+    scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True))
+    assert db.list_friends() == []
+
+
+def test_met_info_keeps_earliest_and_fills_manual_friend(db, tmp_path):
+    f = db.add_friend("Old Friend", "Siren")
+    _write_logs(tmp_path, "FFXIV_CHR01", [
+        [(1700000000, 0x18, "Old Friend", "first time", "Siren"), (1700000001, 0x18, "Main Char", "hi")],
+        [(1700005000, 0x0D, "Old Friend", "later tell", "Siren")],
+    ])
+    scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True))
+    f = db.get_friend(f.id)
+    assert (f.met_as, f.met_via, f.met_at, f.auto_added) == ("Main Char", "Free Company", 1700000000, 0)
+
+
+def test_same_name_other_world_is_a_different_person(db, tmp_path):
+    db.add_friend("Same Name", "Siren")
+    _write_logs(tmp_path, "FFXIV_CHR01", [[
+        (1700000010, 0x0E, "Same Name", "hello", "Odin"),
+        (1700000011, 0x0E, "Main Char", "hi"),
+    ]])
+    scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True))
+    assert sorted((f.name, f.world) for f in db.list_friends()) == [("Same Name", "Odin"), ("Same Name", "Siren")]
+
+
+def test_migrates_old_database(tmp_path):
+    import sqlite3
+
+    p = tmp_path / "old.sqlite3"
+    from ffxivfriends import db as dbmod
+
+    old_schema = dbmod.SCHEMA.replace(
+        """    location TEXT NOT NULL DEFAULT '',
+    met_as TEXT NOT NULL DEFAULT '',
+    met_via TEXT NOT NULL DEFAULT '',
+    met_at REAL NOT NULL DEFAULT 0,
+    auto_added INTEGER NOT NULL DEFAULT 0
+);""", "    location TEXT NOT NULL DEFAULT ''\n);")
+    assert old_schema != dbmod.SCHEMA
+    con = sqlite3.connect(p)
+    con.executescript(old_schema)
+    con.execute("INSERT INTO friends(name, world) VALUES ('Kae Yoshi', 'Siren')")
+    con.commit()
+    con.close()
+    d = Database(p)
+    f = d.find_friend("Kae Yoshi")
+    assert f.met_as == "" and f.auto_added == 0
+    d.update_friend(f.id, met_as="Main Char")
+    assert d.all_met_as() == ["Main Char"]
+    d.close()

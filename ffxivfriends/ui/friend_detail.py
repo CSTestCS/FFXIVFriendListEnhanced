@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
+from ..chatlog import CHANNEL_GROUPS
 from ..db import Database, Friend, app_data_dir
 from ..worlds import data_center_for
 from .util import ago, status_text
@@ -131,6 +132,13 @@ class FriendDetail(QWidget):
         self.location = QLineEdit()
         self.location.setPlaceholderText("last known location")
         self.location.editingFinished.connect(self._save_location)
+        self.met_as = QLineEdit()
+        self.met_as.setPlaceholderText("which of your characters you met them on")
+        self.met_via = QComboBox()
+        self.met_via.setEditable(True)
+        self.met_via.addItems(["", *CHANNEL_GROUPS, "In person", "Other"])
+        self.met_as.editingFinished.connect(self._save_met)
+        self.met_via.currentTextChanged.connect(lambda *_: not self._loading and self._save_met())
         self.status_combo = QComboBox()
         self.status_combo.addItems(["unknown", "online", "offline"])
         self.status_combo.activated.connect(self._save_status)
@@ -139,6 +147,11 @@ class FriendDetail(QWidget):
         self.notes.textChanged.connect(lambda: not self._loading and self._save_timer.start())
         form = QFormLayout()
         form.addRow("Tags", self.tags)
+        met_row = QHBoxLayout()
+        met_row.addWidget(self.met_as, 2)
+        met_row.addWidget(QLabel("via"))
+        met_row.addWidget(self.met_via, 1)
+        form.addRow("Met as", met_row)
         row = QHBoxLayout()
         row.addWidget(self.status_combo)
         row.addWidget(self.location, 1)
@@ -195,7 +208,21 @@ class FriendDetail(QWidget):
         if friend is None:
             self.name.setText("")
             self.sub.setText("Select a friend")
+            self.status.clear()
             self.pic.clear()
+            for lab in self.p_labels.values():
+                lab.clear()
+            self._clear_jobs()
+            self.bio.clear()
+            self._loading = True
+            for w in (self.tags, self.location, self.met_as, self.notes):
+                w.clear()
+            self.met_via.setCurrentText("")
+            self._loading = False
+            self._messages = []
+            self.chat.setRowCount(0)
+            self.chat_count.clear()
+            self.tabs.setTabText(2, "Conversations")
             return
         self._loading = True
         f = friend
@@ -204,6 +231,11 @@ class FriendDetail(QWidget):
         sub = f"{f.world}" + (f" [{dc}]" if dc else "")
         if f.fc_name:
             sub += f"  ·  «{f.fc_name}»"
+        if f.met_text:
+            when = datetime.fromtimestamp(f.met_at).strftime("%Y-%m-%d") if f.met_at else ""
+            sub += f"<br>Met {f.met_text}" + (f" on {when}" if when else "")
+            if f.auto_added:
+                sub += " <span style='color:#9fb8d8'>(auto-added from chat logs)</span>"
         if f.lodestone_error:
             sub += f"<br><span style='color:#e88'>Lodestone: {f.lodestone_error}</span>"
         self.sub.setText(sub)
@@ -229,10 +261,7 @@ class FriendDetail(QWidget):
         p["fc_name"].setText(f.fc_name or "—")
         p["active"].setText(f"{f.active_job or 'Level'} {f.active_level}" if f.active_level else "—")
         p["updated"].setText(ago(f.lodestone_updated_at) if f.lodestone_updated_at else "not loaded")
-        while self.jobs_grid.count():
-            it = self.jobs_grid.takeAt(0)
-            if it.widget():
-                it.widget().deleteLater()
+        self._clear_jobs()
         jobs = sorted(f.jobs.items(), key=lambda kv: (-kv[1], kv[0]))
         cols = 3
         for i, (job, lvl) in enumerate(jobs):
@@ -242,10 +271,18 @@ class FriendDetail(QWidget):
         self.tags.setText(f.tags)
         self.notes.setPlainText(f.notes)
         self.location.setText(f.location)
+        self.met_as.setText(f.met_as)
+        self.met_via.setCurrentText(f.met_via)
         self.status_combo.setCurrentText(f.status)
         self.saved_lbl.setText("")
         self._loading = False
         self.reload_chat()
+
+    def _clear_jobs(self):
+        while self.jobs_grid.count():
+            it = self.jobs_grid.takeAt(0)
+            if it.widget():
+                it.widget().setParent(None)
 
     def reload_chat(self):
         if not self.friend:
@@ -296,6 +333,15 @@ class FriendDetail(QWidget):
         self.friend.tags = self.tags.text().strip()
         self.saved_lbl.setText("Saved " + datetime.now().strftime("%H:%M:%S"))
         self.changed.emit(self.friend.id)
+
+    def _save_met(self):
+        if not self.friend or self._loading:
+            return
+        met_as, met_via = self.met_as.text().strip(), self.met_via.currentText().strip()
+        if (met_as, met_via) != (self.friend.met_as, self.friend.met_via):
+            self.db.update_friend(self.friend.id, met_as=met_as, met_via=met_via)
+            self.friend.met_as, self.friend.met_via = met_as, met_via
+            self.changed.emit(self.friend.id)
 
     def _save_fav(self, v):
         if self.friend:

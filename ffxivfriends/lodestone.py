@@ -127,12 +127,21 @@ def search(name: str, world: str = "") -> list[SearchResult]:
 
 
 def find_character(name: str, world: str) -> SearchResult | None:
-    """Exact (case-insensitive) name + world match, or None."""
+    """Exact (case-insensitive) name + world match, or None.
+
+    Without a world the name must be unique across all worlds; otherwise
+    LodestoneError explains which worlds have a character of that name.
+    """
     results = search(name, world)
-    for r in results:
-        if r.name.lower() == name.strip().lower() and (not world or r.world.lower() == world.strip().lower()):
-            return r
-    return None
+    exact = [r for r in results if r.name.lower() == name.strip().lower()
+             and (not world or r.world.lower() == world.strip().lower())]
+    if not exact:
+        return None
+    if world or len(exact) == 1:
+        return exact[0]
+    worlds = ", ".join(sorted({r.world for r in exact}))
+    raise LodestoneError(f"World unknown and several characters share this name ({worlds}). "
+                         "Right-click > 'Link to a different Lodestone character' to pick one.")
 
 
 # ------------------------------------------------------------- character
