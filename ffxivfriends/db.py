@@ -1,0 +1,387 @@
+"""SQLite storage for friends, notes, chat messages, screenshots and settings."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+
+def app_data_dir() -> Path:
+    base = os.environ.get("FFXIVFRIENDS_DATA_DIR")
+    if base:
+        p = Path(base)
+    elif os.name == "nt":
+        p = Path(os.environ.get("APPDATA", Path.home())) / "FFXIVFriendListEnhanced"
+    else:
+        p = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "FFXIVFriendListEnhanced"
+    p.mkdir(parents=True, exist_ok=True)
+    (p / "images").mkdir(exist_ok=True)
+    return p
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS friends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    world TEXT NOT NULL DEFAULT '',
+    lodestone_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    race TEXT NOT NULL DEFAULT '',
+    clan TEXT NOT NULL DEFAULT '',
+    gender TEXT NOT NULL DEFAULT '',
+    nameday TEXT NOT NULL DEFAULT '',
+    guardian TEXT NOT NULL DEFAULT '',
+    city_state TEXT NOT NULL DEFAULT '',
+    grand_company TEXT NOT NULL DEFAULT '',
+    fc_name TEXT NOT NULL DEFAULT '',
+    fc_id TEXT NOT NULL DEFAULT '',
+    active_job TEXT NOT NULL DEFAULT '',
+    active_level INTEGER NOT NULL DEFAULT 0,
+    jobs_json TEXT NOT NULL DEFAULT '{}',
+    bio TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    portrait_url TEXT NOT NULL DEFAULT '',
+    avatar_path TEXT NOT NULL DEFAULT '',
+    custom_image_path TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    favorite INTEGER NOT NULL DEFAULT 0,
+    added_at REAL NOT NULL DEFAULT 0,
+    lodestone_updated_at REAL NOT NULL DEFAULT 0,
+    lodestone_error TEXT NOT NULL DEFAULT '',
+    last_seen_at REAL NOT NULL DEFAULT 0,
+    last_seen_source TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'unknown',
+    status_at REAL NOT NULL DEFAULT 0,
+    location TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS friends_name_world ON friends(name COLLATE NOCASE, world COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    friend_id INTEGER REFERENCES friends(id) ON DELETE SET NULL,
+    ts REAL NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
+    sender TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    source_ref TEXT NOT NULL DEFAULT '',
+    hash TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS messages_friend ON messages(friend_id, ts);
+
+CREATE TABLE IF NOT EXISTS screenshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    added_at REAL NOT NULL,
+    processed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS logfiles (
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL DEFAULT 0,
+    mtime REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+@dataclass
+class Friend:
+    id: int = 0
+    name: str = ""
+    world: str = ""
+    lodestone_id: str = ""
+    title: str = ""
+    race: str = ""
+    clan: str = ""
+    gender: str = ""
+    nameday: str = ""
+    guardian: str = ""
+    city_state: str = ""
+    grand_company: str = ""
+    fc_name: str = ""
+    fc_id: str = ""
+    active_job: str = ""
+    active_level: int = 0
+    jobs_json: str = "{}"
+    bio: str = ""
+    avatar_url: str = ""
+    portrait_url: str = ""
+    avatar_path: str = ""
+    custom_image_path: str = ""
+    notes: str = ""
+    tags: str = ""
+    favorite: int = 0
+    added_at: float = 0.0
+    lodestone_updated_at: float = 0.0
+    lodestone_error: str = ""
+    last_seen_at: float = 0.0
+    last_seen_source: str = ""
+    status: str = "unknown"
+    status_at: float = 0.0
+    location: str = ""
+
+    @property
+    def jobs(self) -> dict[str, int]:
+        try:
+            return json.loads(self.jobs_json or "{}")
+        except ValueError:
+            return {}
+
+    @property
+    def tag_list(self) -> list[str]:
+        return [t.strip() for t in self.tags.split(",") if t.strip()]
+
+    @property
+    def lodestone_url(self) -> str:
+        if not self.lodestone_id:
+            return ""
+        return f"https://na.finalfantasyxiv.com/lodestone/character/{self.lodestone_id}/"
+
+    @property
+    def image_path(self) -> str:
+        """Best local picture: user crop first, then the Lodestone face."""
+        for p in (self.custom_image_path, self.avatar_path):
+            if p and os.path.exists(p):
+                return p
+        return ""
+
+
+FRIEND_FIELDS = [f.name for f in fields(Friend)]
+
+
+@dataclass
+class Message:
+    id: int = 0
+    friend_id: int | None = None
+    ts: float = 0.0
+    channel: str = ""
+    sender: str = ""
+    text: str = ""
+    source: str = ""
+    source_ref: str = ""
+
+
+def message_hash(ts: float, channel: str, sender: str, text: str, source: str) -> str:
+    # Screenshots are OCR'd, so timestamps are approximate: don't include the
+    # exact second for them, only the minute, to de-duplicate re-imports.
+    tkey = int(ts // 60) if source == "screenshot" else int(ts)
+    raw = f"{tkey}|{channel}|{sender}|{text}|{source}"
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
+
+
+class Database:
+    def __init__(self, path: str | Path | None = None):
+        self.path = str(path or (app_data_dir() / "friends.sqlite3"))
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
+
+    # ------------------------------------------------------------ settings
+    def get_setting(self, key: str, default=None):
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        if row is None:
+            return default
+        try:
+            return json.loads(row["value"])
+        except ValueError:
+            return default
+
+    def set_setting(self, key: str, value) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(value)),
+            )
+            self.conn.commit()
+
+    # ------------------------------------------------------------- friends
+    def _row_to_friend(self, row: sqlite3.Row) -> Friend:
+        return Friend(**{k: row[k] for k in row.keys() if k in FRIEND_FIELDS})
+
+    def list_friends(self) -> list[Friend]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM friends ORDER BY name COLLATE NOCASE").fetchall()
+        return [self._row_to_friend(r) for r in rows]
+
+    def get_friend(self, friend_id: int) -> Friend | None:
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM friends WHERE id=?", (friend_id,)).fetchone()
+        return self._row_to_friend(row) if row else None
+
+    def find_friend(self, name: str, world: str = "") -> Friend | None:
+        with self._lock:
+            if world:
+                row = self.conn.execute(
+                    "SELECT * FROM friends WHERE name=? COLLATE NOCASE AND world=? COLLATE NOCASE", (name, world)
+                ).fetchone()
+            else:
+                row = self.conn.execute("SELECT * FROM friends WHERE name=? COLLATE NOCASE", (name,)).fetchone()
+        return self._row_to_friend(row) if row else None
+
+    def add_friend(self, name: str, world: str, **extra) -> Friend:
+        data = {"name": name.strip(), "world": world.strip(), "added_at": time.time(), **extra}
+        cols = ", ".join(data)
+        qs = ", ".join("?" for _ in data)
+        with self._lock:
+            cur = self.conn.execute(f"INSERT INTO friends({cols}) VALUES({qs})", tuple(data.values()))
+            self.conn.commit()
+            fid = cur.lastrowid
+        # Re-attach any previously logged messages from this person.
+        self.relink_messages()
+        return self.get_friend(fid)
+
+    def update_friend(self, friend_id: int, **values) -> None:
+        values = {k: v for k, v in values.items() if k in FRIEND_FIELDS and k != "id"}
+        if not values:
+            return
+        sets = ", ".join(f"{k}=?" for k in values)
+        with self._lock:
+            self.conn.execute(f"UPDATE friends SET {sets} WHERE id=?", (*values.values(), friend_id))
+            self.conn.commit()
+
+    def delete_friend(self, friend_id: int) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM friends WHERE id=?", (friend_id,))
+            self.conn.commit()
+
+    def mark_seen(self, friend_id: int, ts: float, source: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE friends SET last_seen_at=?, last_seen_source=? WHERE id=? AND last_seen_at < ?",
+                (ts, source, friend_id, ts),
+            )
+            self.conn.commit()
+
+    def set_status(self, friend_id: int, status: str, ts: float, location: str | None = None) -> None:
+        with self._lock:
+            row = self.conn.execute("SELECT status_at FROM friends WHERE id=?", (friend_id,)).fetchone()
+            if row is None or row["status_at"] > ts:
+                return  # don't overwrite newer information with older
+            if location is None:
+                self.conn.execute(
+                    "UPDATE friends SET status=?, status_at=? WHERE id=?", (status, ts, friend_id)
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE friends SET status=?, status_at=?, location=? WHERE id=?",
+                    (status, ts, location, friend_id),
+                )
+            self.conn.commit()
+
+    def all_tags(self) -> list[str]:
+        tags: set[str] = set()
+        for f in self.list_friends():
+            tags.update(f.tag_list)
+        return sorted(tags, key=str.lower)
+
+    # ------------------------------------------------------------ messages
+    def add_messages(self, msgs: list[Message]) -> int:
+        """Insert messages, ignoring duplicates. Returns number inserted."""
+        added = 0
+        with self._lock:
+            for m in msgs:
+                h = message_hash(m.ts, m.channel, m.sender, m.text, m.source)
+                cur = self.conn.execute(
+                    "INSERT OR IGNORE INTO messages(friend_id, ts, channel, sender, text, source, source_ref, hash)"
+                    " VALUES(?,?,?,?,?,?,?,?)",
+                    (m.friend_id, m.ts, m.channel, m.sender, m.text, m.source, m.source_ref, h),
+                )
+                added += cur.rowcount
+            self.conn.commit()
+        return added
+
+    def messages_for(self, friend_id: int, limit: int = 5000) -> list[Message]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE friend_id=? ORDER BY ts DESC, id DESC LIMIT ?", (friend_id, limit)
+            ).fetchall()
+        out = [Message(**{k: r[k] for k in r.keys() if k != "hash"}) for r in rows]
+        out.reverse()
+        return out
+
+    def message_count(self, friend_id: int) -> int:
+        with self._lock:
+            return self.conn.execute("SELECT COUNT(*) FROM messages WHERE friend_id=?", (friend_id,)).fetchone()[0]
+
+    def delete_message(self, message_id: int) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM messages WHERE id=?", (message_id,))
+            self.conn.commit()
+
+    def relink_messages(self) -> int:
+        """Attach unassigned messages whose sender matches a friend's name."""
+        from .names import extract_name
+
+        friends = self.list_friends()
+        by_name: dict[str, int] = {}
+        for f in friends:
+            by_name.setdefault(f.name.lower(), f.id)
+        changed = 0
+        with self._lock:
+            rows = self.conn.execute("SELECT id, sender FROM messages WHERE friend_id IS NULL").fetchall()
+            for r in rows:
+                fid = by_name.get(extract_name(r["sender"]).lower())
+                if fid:
+                    self.conn.execute("UPDATE messages SET friend_id=? WHERE id=?", (fid, r["id"]))
+                    changed += 1
+            self.conn.commit()
+        return changed
+
+    # --------------------------------------------------------- screenshots
+    def add_screenshot(self, path: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO screenshots(path, added_at) VALUES(?, ?)", (path, time.time())
+            )
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def pending_screenshots(self) -> list[str]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT path FROM screenshots WHERE processed=0 ORDER BY added_at"
+            ).fetchall()
+        return [r["path"] for r in rows if os.path.exists(r["path"])]
+
+    def mark_screenshot(self, path: str, processed: int = 1) -> None:
+        with self._lock:
+            self.conn.execute("UPDATE screenshots SET processed=? WHERE path=?", (processed, path))
+            self.conn.commit()
+
+    def known_screenshot(self, path: str) -> bool:
+        with self._lock:
+            return self.conn.execute("SELECT 1 FROM screenshots WHERE path=?", (path,)).fetchone() is not None
+
+    # ------------------------------------------------------------ logfiles
+    def logfile_state(self, path: str) -> tuple[int, float]:
+        with self._lock:
+            row = self.conn.execute("SELECT size, mtime FROM logfiles WHERE path=?", (path,)).fetchone()
+        return (row["size"], row["mtime"]) if row else (-1, 0.0)
+
+    def set_logfile_state(self, path: str, size: int, mtime: float) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO logfiles(path, size, mtime) VALUES(?,?,?) "
+                "ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime=excluded.mtime",
+                (path, size, mtime),
+            )
+            self.conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()

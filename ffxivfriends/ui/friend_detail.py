@@ -1,0 +1,369 @@
+"""Right-hand panel: profile, notes and conversation history of one friend."""
+from __future__ import annotations
+
+import time
+from datetime import datetime
+
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from ..db import Database, Friend, app_data_dir
+from ..worlds import data_center_for
+from .util import ago, status_text
+
+
+class FriendDetail(QWidget):
+    changed = Signal(int)            # friend id whose data changed
+    refreshRequested = Signal(int)
+    screenshotRequested = Signal(int)
+
+    def __init__(self, db: Database, parent=None):
+        super().__init__(parent)
+        self.db = db
+        self.friend: Friend | None = None
+        self._loading = False
+
+        # ---------- header
+        self.pic = QLabel()
+        self.pic.setFixedSize(128, 128)
+        self.pic.setAlignment(Qt.AlignCenter)
+        self.pic.setStyleSheet("border:1px solid #444; background:#1d1d22; border-radius:6px")
+        self.name = QLabel()
+        self.name.setStyleSheet("font-size:18pt; font-weight:600")
+        self.name.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.sub = QLabel()
+        self.sub.setWordWrap(True)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.fav = QCheckBox("★ Favorite")
+        self.fav.toggled.connect(self._save_fav)
+        head_text = QVBoxLayout()
+        head_text.addWidget(self.name)
+        head_text.addWidget(self.sub)
+        head_text.addWidget(self.status)
+        head_text.addWidget(self.fav)
+        head_text.addStretch(1)
+        head = QHBoxLayout()
+        head.addWidget(self.pic)
+        head.addLayout(head_text, 1)
+
+        btns = QHBoxLayout()
+        self.lodestone_btn = QPushButton("Open Lodestone")
+        self.lodestone_btn.clicked.connect(self._open_lodestone)
+        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn.setToolTip("Re-download this character's Lodestone page")
+        self.refresh_btn.clicked.connect(lambda: self.friend and self.refreshRequested.emit(self.friend.id))
+        self.pic_btn = QPushButton("Picture ▾")
+        pic_menu = QMenu(self)
+        pic_menu.addAction("Crop from a screenshot…", lambda: self.friend and self.screenshotRequested.emit(self.friend.id))
+        pic_menu.addAction("Choose image file…", self._choose_picture)
+        pic_menu.addAction("Use Lodestone picture", self._clear_picture)
+        self.pic_btn.setMenu(pic_menu)
+        for b in (self.lodestone_btn, self.refresh_btn, self.pic_btn):
+            btns.addWidget(b)
+        btns.addStretch(1)
+
+        # ---------- tabs
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_profile(), "Profile")
+        self.tabs.addTab(self._build_notes(), "Notes")
+        self.tabs.addTab(self._build_chat(), "Conversations")
+
+        lay = QVBoxLayout(self)
+        lay.addLayout(head)
+        lay.addLayout(btns)
+        lay.addWidget(self.tabs, 1)
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(600)
+        self._save_timer.timeout.connect(self._save_notes)
+        self.setEnabled(False)
+
+    # ------------------------------------------------------------- builders
+    def _build_profile(self):
+        w = QWidget()
+        self.profile_form = QFormLayout()
+        self.p_labels = {}
+        for key, label in [
+            ("title", "Title"), ("race", "Race / Clan"), ("gender", "Gender"), ("nameday", "Nameday"),
+            ("guardian", "Guardian"), ("city_state", "City-state"), ("grand_company", "Grand Company"),
+            ("fc_name", "Free Company"), ("active", "Current job"), ("updated", "Lodestone data"),
+        ]:
+            lab = QLabel()
+            lab.setWordWrap(True)
+            lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            self.p_labels[key] = lab
+            self.profile_form.addRow(label + ":", lab)
+        self.jobs_grid = QGridLayout()
+        self.jobs_grid.setHorizontalSpacing(16)
+        self.bio = QLabel()
+        self.bio.setWordWrap(True)
+        self.bio.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        il.addLayout(self.profile_form)
+        jl = QLabel("<b>Jobs</b>")
+        il.addWidget(jl)
+        il.addLayout(self.jobs_grid)
+        il.addWidget(QLabel("<b>Character profile</b>"))
+        il.addWidget(self.bio)
+        il.addStretch(1)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setWidget(inner)
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        l.addWidget(sc)
+        return w
+
+    def _build_notes(self):
+        w = QWidget()
+        self.tags = QLineEdit()
+        self.tags.setPlaceholderText("comma separated, e.g. raid, crafter, RP")
+        self.tags.textEdited.connect(lambda *_: self._save_timer.start())
+        self.location = QLineEdit()
+        self.location.setPlaceholderText("last known location")
+        self.location.editingFinished.connect(self._save_location)
+        self.status_combo = QComboBox()
+        self.status_combo.addItems(["unknown", "online", "offline"])
+        self.status_combo.activated.connect(self._save_status)
+        self.notes = QPlainTextEdit()
+        self.notes.setPlaceholderText("Anything you want to remember about this person…")
+        self.notes.textChanged.connect(lambda: not self._loading and self._save_timer.start())
+        form = QFormLayout()
+        form.addRow("Tags", self.tags)
+        row = QHBoxLayout()
+        row.addWidget(self.status_combo)
+        row.addWidget(self.location, 1)
+        form.addRow("Status / location", row)
+        l = QVBoxLayout(w)
+        l.addLayout(form)
+        l.addWidget(self.notes, 1)
+        self.saved_lbl = QLabel("")
+        self.saved_lbl.setStyleSheet("color:#888")
+        l.addWidget(self.saved_lbl)
+        return w
+
+    def _build_chat(self):
+        w = QWidget()
+        self.chat_filter = QLineEdit()
+        self.chat_filter.setPlaceholderText("Search conversation…")
+        self.chat_filter.textChanged.connect(self._fill_chat)
+        self.chat_channel = QComboBox()
+        self.chat_channel.addItem("All channels")
+        self.chat_channel.currentIndexChanged.connect(self._fill_chat)
+        export = QPushButton("Export…")
+        export.clicked.connect(self._export_chat)
+        top = QHBoxLayout()
+        top.addWidget(self.chat_filter, 1)
+        top.addWidget(self.chat_channel)
+        top.addWidget(export)
+        self.chat = QTableWidget(0, 5)
+        self.chat.setHorizontalHeaderLabels(["When", "Channel", "From", "Message", "Source"])
+        self.chat.verticalHeader().hide()
+        self.chat.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.chat.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.chat.setWordWrap(True)
+        hh = self.chat.horizontalHeader()
+        for c in (0, 1, 2, 4):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.chat.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.chat.customContextMenuRequested.connect(self._chat_menu)
+        self.chat_count = QLabel()
+        l = QVBoxLayout(w)
+        l.addLayout(top)
+        l.addWidget(self.chat, 1)
+        l.addWidget(self.chat_count)
+        self._messages = []
+        return w
+
+    # --------------------------------------------------------------- show
+    def show_friend(self, friend: Friend | None, timeout_min: int = 30):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self._save_notes()
+        self.friend = friend
+        self.setEnabled(friend is not None)
+        if friend is None:
+            self.name.setText("")
+            self.sub.setText("Select a friend")
+            self.pic.clear()
+            return
+        self._loading = True
+        f = friend
+        self.name.setText(f.name)
+        dc = data_center_for(f.world)
+        sub = f"{f.world}" + (f" [{dc}]" if dc else "")
+        if f.fc_name:
+            sub += f"  ·  «{f.fc_name}»"
+        if f.lodestone_error:
+            sub += f"<br><span style='color:#e88'>Lodestone: {f.lodestone_error}</span>"
+        self.sub.setText(sub)
+        self.status.setText(status_text(f, timeout_min, rich=True))
+        self.fav.blockSignals(True)
+        self.fav.setChecked(bool(f.favorite))
+        self.fav.blockSignals(False)
+        pm = QPixmap(f.image_path) if f.image_path else QPixmap()
+        if pm.isNull():
+            self.pic.setText("no picture")
+        else:
+            self.pic.setPixmap(pm.scaled(128, 128, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.lodestone_btn.setEnabled(bool(f.lodestone_id))
+
+        p = self.p_labels
+        p["title"].setText(f.title or "—")
+        p["race"].setText(" / ".join(x for x in (f.race, f.clan) if x) or "—")
+        p["gender"].setText(f.gender or "—")
+        p["nameday"].setText(f.nameday or "—")
+        p["guardian"].setText(f.guardian or "—")
+        p["city_state"].setText(f.city_state or "—")
+        p["grand_company"].setText(f.grand_company or "—")
+        p["fc_name"].setText(f.fc_name or "—")
+        p["active"].setText(f"{f.active_job or 'Level'} {f.active_level}" if f.active_level else "—")
+        p["updated"].setText(ago(f.lodestone_updated_at) if f.lodestone_updated_at else "not loaded")
+        while self.jobs_grid.count():
+            it = self.jobs_grid.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        jobs = sorted(f.jobs.items(), key=lambda kv: (-kv[1], kv[0]))
+        cols = 3
+        for i, (job, lvl) in enumerate(jobs):
+            self.jobs_grid.addWidget(QLabel(f"{job}: <b>{lvl}</b>"), i // cols, i % cols)
+        self.bio.setText(f.bio or "—")
+
+        self.tags.setText(f.tags)
+        self.notes.setPlainText(f.notes)
+        self.location.setText(f.location)
+        self.status_combo.setCurrentText(f.status)
+        self.saved_lbl.setText("")
+        self._loading = False
+        self.reload_chat()
+
+    def reload_chat(self):
+        if not self.friend:
+            return
+        self._messages = self.db.messages_for(self.friend.id)
+        chans = sorted({m.channel for m in self._messages})
+        cur = self.chat_channel.currentText()
+        self.chat_channel.blockSignals(True)
+        self.chat_channel.clear()
+        self.chat_channel.addItem("All channels")
+        self.chat_channel.addItems(chans)
+        if cur in chans:
+            self.chat_channel.setCurrentText(cur)
+        self.chat_channel.blockSignals(False)
+        self._fill_chat()
+        self.tabs.setTabText(2, f"Conversations ({len(self._messages)})")
+
+    def _filtered_messages(self):
+        q = self.chat_filter.text().lower().strip()
+        ch = self.chat_channel.currentText()
+        return [m for m in self._messages
+                if (ch == "All channels" or m.channel == ch)
+                and (not q or q in m.text.lower() or q in m.sender.lower())]
+
+    def _fill_chat(self):
+        msgs = self._filtered_messages()
+        self.chat.setRowCount(len(msgs))
+        for i, m in enumerate(msgs):
+            sender = m.sender
+            if m.channel == "Tell (out)":
+                sender = f"You → {m.sender}"
+            vals = [datetime.fromtimestamp(m.ts).strftime("%Y-%m-%d %H:%M"), m.channel, sender, m.text, m.source]
+            for j, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if j == 0:
+                    it.setData(Qt.UserRole, m.id)
+                self.chat.setItem(i, j, it)
+        self.chat.resizeRowsToContents()
+        self.chat.scrollToBottom()
+        self.chat_count.setText(f"{len(msgs)} message(s)")
+
+    # -------------------------------------------------------------- saving
+    def _save_notes(self):
+        if not self.friend or self._loading:
+            return
+        self.db.update_friend(self.friend.id, notes=self.notes.toPlainText(), tags=self.tags.text().strip())
+        self.friend.notes = self.notes.toPlainText()
+        self.friend.tags = self.tags.text().strip()
+        self.saved_lbl.setText("Saved " + datetime.now().strftime("%H:%M:%S"))
+        self.changed.emit(self.friend.id)
+
+    def _save_fav(self, v):
+        if self.friend:
+            self.db.update_friend(self.friend.id, favorite=int(v))
+            self.changed.emit(self.friend.id)
+
+    def _save_status(self):
+        if self.friend:
+            self.db.update_friend(self.friend.id, status=self.status_combo.currentText(), status_at=time.time())
+            self.changed.emit(self.friend.id)
+
+    def _save_location(self):
+        if self.friend and self.location.text() != self.friend.location:
+            self.db.update_friend(self.friend.id, location=self.location.text().strip())
+            self.friend.location = self.location.text().strip()
+            self.changed.emit(self.friend.id)
+
+    def _open_lodestone(self):
+        if self.friend and self.friend.lodestone_url:
+            QDesktopServices.openUrl(QUrl(self.friend.lodestone_url))
+
+    def _choose_picture(self):
+        if not self.friend:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Choose picture", "", "Images (*.png *.jpg *.jpeg *.bmp)")
+        if not path:
+            return
+        pm = QPixmap(path)
+        if pm.isNull():
+            return
+        dest = app_data_dir() / "images" / f"friend_{self.friend.id}_{int(time.time())}.png"
+        pm.scaled(512, 512, Qt.KeepAspectRatio, Qt.SmoothTransformation).save(str(dest), "PNG")
+        self.db.update_friend(self.friend.id, custom_image_path=str(dest))
+        self.changed.emit(self.friend.id)
+
+    def _clear_picture(self):
+        if self.friend:
+            self.db.update_friend(self.friend.id, custom_image_path="")
+            self.changed.emit(self.friend.id)
+
+    def _chat_menu(self, pos):
+        rows = sorted({i.row() for i in self.chat.selectedIndexes()})
+        if not rows:
+            return
+        menu = QMenu(self)
+        act_copy = menu.addAction("Copy")
+        act_del = menu.addAction(f"Delete {len(rows)} message(s)")
+        chosen = menu.exec(self.chat.viewport().mapToGlobal(pos))
+        if chosen == act_copy:
+            from PySide6.QtWidgets import QApplication
+
+            lines = []
+            for r in rows:
+                lines.append(" | ".join(self.chat.item(r, c).text() for c in range(4)))
+            QApplication.clipboard().setText("\n".join(lines))
+        elif chosen == act_del:
+            if QMessageBox.question(self, "Delete", "Delete the selected messages?") == QMessageBox.Yes:
+                for r in rows:
+                    self.db.delete_message(self.chat.item(r, 0).data(Qt.UserRole))
+                self.reload_chat()
+
+    def _export_chat(self):
+        if not self.friend:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export conversation", f"{self.friend.name}.txt", "Text (*.txt)")
+        if not path:
+            return
+        with open(path, "w", encoding="utf-8") as fh:
+            for m in self._filtered_messages():
+                when = datetime.fromtimestamp(m.ts).strftime("%Y-%m-%d %H:%M")
+                fh.write(f"[{when}] [{m.channel}] {m.sender}: {m.text}\n")
