@@ -17,8 +17,7 @@ def _friend_index(db: Database) -> dict[str, int]:
 
 
 REPLY_WINDOW = 600  # seconds
-PARSER_VERSION = 3  # bump to make existing installs re-read all chat logs
-PUBLIC_SPAM_TYPES = {0x0B, 0x1E, 0x1B}  # Shout, Yell, Novice Network: only kept for friends
+PARSER_VERSION = 4  # bump to make existing installs re-read all chat logs
 
 
 @dataclass
@@ -122,9 +121,9 @@ def ingest_chat_entries(
                     mine.partner, mine.friend_id = name, fid
                     msgs.append(mine)
         if e.type in chatlog.CONVERSATION_TYPES:
-            # Keep lines from people not (yet) on your list too, so adding them
-            # later brings their history with them. Public spam is skipped.
-            if fid is None and (friends_only or e.type in PUBLIC_SPAM_TYPES or not name):
+            # Keep lines from everyone, so adding someone later brings their
+            # history, and conversations show the whole channel as it was.
+            if fid is None and (friends_only or not name):
                 continue
             msgs.append(Message(friend_id=fid, ts=e.ts, channel=e.channel, sender=e.sender, text=e.text,
                                 source="chatlog", source_ref=source_ref, sender_name=name))

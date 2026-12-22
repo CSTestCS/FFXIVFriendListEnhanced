@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QKeySequence, QPixmap
+from PySide6.QtGui import QAction, QShortcut, QColor, QDesktopServices, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
@@ -240,6 +240,9 @@ class MainWindow(QMainWindow):
         t.customContextMenuRequested.connect(self._table_menu)
         t.cellDoubleClicked.connect(lambda r, c: self._toggle_fav_row(r) if c == 0 else None)
         self.table = t
+        delete = QShortcut(QKeySequence(Qt.Key_Delete), t)
+        delete.setContext(Qt.WidgetWithChildrenShortcut)  # only while the friend list has focus
+        delete.activated.connect(self.remove_selected)
 
     # ------------------------------------------------------------- data
     @property
@@ -469,7 +472,7 @@ class MainWindow(QMainWindow):
         if any(self.db.get_friend(i).auto_added for i in ids):
             a_keep = menu.addAction("Mark as added by me (keep)")
         menu.addSeparator()
-        a_del = menu.addAction(f"Remove {len(ids)} friend(s)")
+        a_del = menu.addAction(f"Remove {len(ids)} friend(s)\tDel")
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
         if chosen is None:
             return
@@ -511,16 +514,33 @@ class MainWindow(QMainWindow):
                 self.db.update_friend(fid, auto_added=0)
             self.reload()
         elif chosen == a_del:
-            names = ", ".join(self.db.get_friend(i).name for i in ids[:5]) + ("…" if len(ids) > 5 else "")
-            if QMessageBox.question(self, "Remove", f"Remove {names}?\nTheir notes are deleted; logged "
-                                    "conversations are kept but unlinked.\nThey won't be auto-added from chat "
-                                    "logs again (undo in Settings).") == QMessageBox.Yes:
-                for fid in ids:
-                    fr = self.db.get_friend(fid)
-                    self.db.ignore(fr.name, fr.world)
-                    self.db.delete_friend(fid)
-                self.detail.show_friend(None)
-                self.reload(keep_selection=False)
+            self.remove_selected()
+
+    def remove_selected(self):
+        """Remove the selected friend(s) (Delete key or context menu), after confirming."""
+        ids = self.selected_ids()
+        if not ids:
+            return
+        names = ", ".join(self.db.get_friend(i).name for i in ids[:5]) + ("…" if len(ids) > 5 else "")
+        answer = QMessageBox.question(
+            self, "Remove", f"Remove {names}?\nTheir notes are deleted; logged conversations are kept but "
+            "unlinked.\nThey won't be auto-added from chat logs again (undo in Settings).",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer != QMessageBox.Yes:
+            return
+        # keep the cursor near where it was
+        rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
+        for fid in ids:
+            fr = self.db.get_friend(fid)
+            if fr:
+                self.db.ignore(fr.name, fr.world)
+                self.db.delete_friend(fid)
+        self.detail.show_friend(None)
+        self.reload(keep_selection=False)
+        if self.table.rowCount():
+            r = min(rows[0] if rows else 0, self.table.rowCount() - 1)
+            self.table.selectRow(r)
+        self.table.setFocus()
 
     # ------------------------------------------------------------ friends
     def add_friend(self):
@@ -832,7 +852,12 @@ remembered, so later screenshots only need one click.<br><br>
 <b>Chat log import</b><br>
 FFXIV saves your chat history itself in <i>Documents\\My Games\\FINAL FANTASY XIV - A Realm Reborn\\FFXIV_CHR…\\log</i>.
 Turn on <i>Chat log import</i> and conversations from your friends are added automatically
-(with a delay, because the game writes these files in batches).<br><br>
+(with a delay, because the game writes these files in batches). A friend's Conversations tab shows everyone
+in the same channel around their lines (friend in gold, you in blue, others in grey); untick <i>Everyone</i>
+for just the two of you. Tells are only ever shown with the person you were telling.<br><br>
+
+<b>Removing friends</b><br>
+Select one or more friends and press <i>Delete</i> (or right-click &gt; Remove).<br><br>
 
 <b>Auto-added players and "Met as"</b><br>
 Players who talk with you in the channels chosen in Settings (Tell, Party, FC, Linkshells… by default) are

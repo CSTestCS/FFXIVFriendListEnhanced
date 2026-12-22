@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_friend ON messages(friend_id, ts);
 CREATE INDEX IF NOT EXISTS messages_sender_name ON messages(sender_name);
 CREATE INDEX IF NOT EXISTS messages_partner ON messages(partner);
+CREATE INDEX IF NOT EXISTS messages_channel_ts ON messages(channel, ts);
 
 CREATE TABLE IF NOT EXISTS screenshots (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -202,6 +203,10 @@ class Message:
     source_ref: str = ""
     sender_name: str = ""  # "First Last" of the sender (filled in automatically)
     partner: str = ""      # for your own lines: who you were talking to
+
+
+PRIVATE_CHANNELS = {"Tell", "Tell (out)"}
+CONTEXT_WINDOW = 600.0  # seconds of surrounding channel chat shown around a friend's lines
 
 
 def message_hash(ts: float, channel: str, sender: str, text: str, source: str) -> str:
@@ -455,6 +460,49 @@ class Database:
         out = [Message(**{k: r[k] for k in r.keys() if k != "hash"}) for r in rows]
         out.reverse()
         return out
+
+    def _context_intervals(self, friend_id: int, window: float) -> list[tuple[str, float, float]]:
+        """Time ranges (per channel) around everything said by/to this friend."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT channel, ts FROM messages WHERE friend_id=? ORDER BY channel, ts", (friend_id,)
+            ).fetchall()
+        out: list[tuple[str, float, float]] = []
+        for ch, ts in rows:
+            if ch in PRIVATE_CHANNELS:
+                continue
+            lo, hi = ts - window, ts + window
+            if out and out[-1][0] == ch and lo <= out[-1][2]:
+                out[-1] = (ch, out[-1][1], max(out[-1][2], hi))
+            else:
+                out.append((ch, lo, hi))
+        return out
+
+    def conversation_for(self, friend_id: int, limit: int | None = 5000,
+                         window: float = CONTEXT_WINDOW) -> tuple[list[Message], int]:
+        """The friend's messages plus everyone else's lines in the same channels
+        around them (FC, party, linkshell... as it looked in game).
+
+        Returns (newest ``limit`` messages in time order, total available).
+        Tells are private: only tells with this friend are included.
+        """
+        intervals = self._context_intervals(friend_id, window)
+        rows: dict[int, sqlite3.Row] = {}
+        with self._lock:
+            for r in self.conn.execute("SELECT * FROM messages WHERE friend_id=?", (friend_id,)):
+                rows[r["id"]] = r
+            # SQLite limits the number of terms per query, so ask in chunks.
+            for i in range(0, len(intervals), 300):
+                chunk = intervals[i:i + 300]
+                cond = " OR ".join("(channel=? AND ts BETWEEN ? AND ?)" for _ in chunk)
+                params = [v for iv in chunk for v in iv]
+                for r in self.conn.execute(f"SELECT * FROM messages WHERE {cond}", params):
+                    rows[r["id"]] = r
+        ordered = sorted(rows.values(), key=lambda r: (r["ts"], r["id"]))
+        total = len(ordered)
+        if limit is not None:
+            ordered = ordered[-limit:]
+        return [Message(**{k: r[k] for k in r.keys() if k != "hash"}) for r in ordered], total
 
     def message_count(self, friend_id: int) -> int:
         with self._lock:

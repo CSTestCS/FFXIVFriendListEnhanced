@@ -82,6 +82,10 @@ on your list. Two caveats:
   characters share that name, you pick the right one with right-click → *Link to a different Lodestone
   character*. Busy public channels (Say, Shout, Novice Network) are off by default so a trip to Limsa
   doesn't add 200 strangers. Removed players are never re-added, and you can undo that in Settings.
+- **Conversations show the whole channel.** A friend's Conversations tab includes everyone's lines in
+  the same channel (FC, party, linkshell, say…) within 10 minutes of anything they said: friend in gold,
+  you in blue, others in grey. Tells stay private to that friend. Untick **Everyone** to see just the two
+  of you.
 - **FFXIV doesn't keep old chat logs.** Every session it starts writing at `00000000.log` again and
   overwrites the previous session's files. Only higher-numbered files left over from longer sessions
   survive, which is why the file dates go back years while most of the history is gone. The app keeps

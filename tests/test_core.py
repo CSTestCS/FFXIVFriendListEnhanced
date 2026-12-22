@@ -426,7 +426,7 @@ def test_friend_added_later_gets_full_history(db, tmp_path):
     assert [m.text for m in db.messages_for(f.id)] == [
         "hey, nice glam", "thank you!", "where's the hat from?", "add me!", "done :)"]
     with db._lock:
-        assert db.conn.execute("SELECT COUNT(*) FROM messages WHERE sender_name='Loud Seller'").fetchone()[0] == 0
+        assert db.conn.execute("SELECT COUNT(*) FROM messages WHERE sender_name='Loud Seller'").fetchone()[0] == 1
 
 
 def test_overwritten_log_files_keep_old_history(db, tmp_path):
@@ -466,3 +466,26 @@ def test_migrates_old_messages_table(tmp_path):
     f = d.add_friend("Old Pal", "Siren")
     assert [m.text for m in d.messages_for(f.id)] == ["from v1"]
     d.close()
+
+
+def test_conversation_includes_everyone_in_the_channel(db, tmp_path):
+    _write_logs(tmp_path, "FFXIV_CHR01", [[
+        (1700000000, 0x18, "Other Member", "morning FC"),                # context (before)
+        (1700000060, 0x18, "Pal Person", "hi all", "Siren"),             # the friend
+        (1700000090, 0x18, "Main Char", "hey Pal"),                      # you
+        (1700000120, 0x18, "Other Member", "o/ Pal", "Siren"),           # context (after)
+        (1700000130, 0x0D, "Stranger Tell", "private to you", "Siren"),  # tells aren't context
+        (1700000140, 0x0B, "Loud Seller", "WTS", "Siren"),               # other channel
+        (1700090000, 0x18, "Other Member", "next day, Pal not around"),  # outside the window
+    ]])
+    f = db.add_friend("Pal Person", "Siren")
+    scan_chat_logs(db, str(tmp_path), friends_only=False)
+    msgs, total = db.conversation_for(f.id)
+    assert [(m.sender_name, m.text) for m in msgs] == [
+        ("Other Member", "morning FC"), ("Pal Person", "hi all"), ("Main Char", "hey Pal"),
+        ("Other Member", "o/ Pal")]
+    assert total == 4
+    assert [m.text for m in db.conversation_for(f.id, limit=2)[0]] == ["hey Pal", "o/ Pal"]
+    # public shouts are now kept for everyone too
+    with db._lock:
+        assert db.conn.execute("SELECT COUNT(*) FROM messages WHERE sender_name='Loud Seller'").fetchone()[0] == 1

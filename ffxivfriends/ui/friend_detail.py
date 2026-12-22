@@ -180,11 +180,17 @@ class FriendDetail(QWidget):
         self.chat_channel = QComboBox()
         self.chat_channel.addItem("All channels")
         self.chat_channel.currentIndexChanged.connect(self._fill_chat)
+        self.everyone = QCheckBox("Everyone")
+        self.everyone.setToolTip("Show everyone's messages in the same channel around this friend's\n"
+                                 "(FC, party, linkshell… as it looked in game). Untick for just the two of you.")
+        self.everyone.setChecked(bool(self.db.get_setting("conversation_everyone", True)))
+        self.everyone.toggled.connect(self._everyone_toggled)
         export = QPushButton("Export…")
         export.clicked.connect(self._export_chat)
         top = QHBoxLayout()
         top.addWidget(self.chat_filter, 1)
         top.addWidget(self.chat_channel)
+        top.addWidget(self.everyone)
         top.addWidget(export)
         self.chat = QTableWidget(0, 4)
         self.chat.setHorizontalHeaderLabels(["When", "Ch.", "From", "Message"])
@@ -317,9 +323,12 @@ class FriendDetail(QWidget):
         scroll position is kept unless you were already at the newest message."""
         if not self.friend:
             return
-        total = self.db.message_count(self.friend.id)
-        limit = total if self._show_all else MESSAGE_LIMIT
-        msgs = self.db.messages_for(self.friend.id, limit=max(limit, 1))
+        limit = None if self._show_all else MESSAGE_LIMIT
+        if self.everyone.isChecked():
+            msgs, total = self.db.conversation_for(self.friend.id, limit=limit)
+        else:
+            total = self.db.message_count(self.friend.id)
+            msgs = self.db.messages_for(self.friend.id, limit=max(limit or total, 1))
         old_ids = [m.id for m in self._messages]
         new_ids = [m.id for m in msgs]
         if keep_position and new_ids == old_ids:
@@ -355,6 +364,10 @@ class FriendDetail(QWidget):
         if cur in chans:
             self.chat_channel.setCurrentText(cur)
         self.chat_channel.blockSignals(False)
+
+    def _everyone_toggled(self, on: bool):
+        self.db.set_setting("conversation_everyone", on)
+        self.reload_chat(keep_position=False)
 
     def _load_all(self):
         self._show_all = True
@@ -413,6 +426,9 @@ class FriendDetail(QWidget):
         my_names = {v.get("name") for v in (self.db.get_setting("my_characters", {}) or {}).values()}
         self.chat.setRowCount(start + len(msgs))
         you = QColor("#9fb8d8")
+        them = QColor("#f0c060")
+        others = QColor("#9a9aa2")
+        friend_name = self.friend.name.lower() if self.friend else ""
         for i, m in enumerate(msgs, start):
             sender = m.sender
             if m.channel == "Tell (out)":
@@ -427,8 +443,15 @@ class FriendDetail(QWidget):
                 it.setToolTip(tip if j < 3 else m.text)
                 if j == 0:
                     it.setData(Qt.UserRole, m.id)
-                if j == 2 and sender.startswith("You"):
-                    it.setForeground(you)
+                is_friend = (m.sender_name or m.sender).lower() == friend_name and m.channel != "Tell (out)"
+                if sender.startswith("You"):
+                    if j == 2:
+                        it.setForeground(you)
+                elif is_friend:
+                    if j == 2:
+                        it.setForeground(them)
+                elif j >= 2:
+                    it.setForeground(others)  # someone else in the channel
                 self.chat.setItem(i, j, it)
 
     # -------------------------------------------------------------- saving
