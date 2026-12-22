@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
@@ -16,6 +16,12 @@ from ..chatlog import CHANNEL_GROUPS
 from ..db import Database, Friend, app_data_dir
 from ..worlds import data_center_for
 from .util import ago, status_text
+
+
+SHORT_CHANNEL = {
+    "Free Company": "FC", "Tell (out)": "Tell", "Alliance": "Ally", "Novice Network": "NN",
+    "PvP Team": "PvP", "Shout": "Shout", "Party": "Party", "Say": "Say", "Yell": "Yell",
+}
 
 
 class FriendDetail(QWidget):
@@ -178,16 +184,17 @@ class FriendDetail(QWidget):
         top.addWidget(self.chat_filter, 1)
         top.addWidget(self.chat_channel)
         top.addWidget(export)
-        self.chat = QTableWidget(0, 5)
-        self.chat.setHorizontalHeaderLabels(["When", "Channel", "From", "Message", "Source"])
+        self.chat = QTableWidget(0, 4)
+        self.chat.setHorizontalHeaderLabels(["When", "Ch.", "From", "Message"])
         self.chat.verticalHeader().hide()
         self.chat.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.chat.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.chat.setWordWrap(True)
         hh = self.chat.horizontalHeader()
-        for c in (0, 1, 2, 4):
+        for c in (0, 1, 2):
             hh.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.chat.setTextElideMode(Qt.ElideNone)
         self.chat.setContextMenuPolicy(Qt.CustomContextMenu)
         self.chat.customContextMenuRequested.connect(self._chat_menu)
         self.chat_count = QLabel()
@@ -309,16 +316,24 @@ class FriendDetail(QWidget):
 
     def _fill_chat(self):
         msgs = self._filtered_messages()
+        my_names = {v.get("name") for v in (self.db.get_setting("my_characters", {}) or {}).values()}
         self.chat.setRowCount(len(msgs))
         for i, m in enumerate(msgs):
             sender = m.sender
             if m.channel == "Tell (out)":
                 sender = f"You → {m.sender}"
-            vals = [datetime.fromtimestamp(m.ts).strftime("%Y-%m-%d %H:%M"), m.channel, sender, m.text, m.source]
+            elif m.sender in my_names:
+                sender = "You"
+            when = datetime.fromtimestamp(m.ts)
+            vals = [when.strftime("%m-%d %H:%M"), SHORT_CHANNEL.get(m.channel, m.channel), sender, m.text]
+            tip = f"{when:%Y-%m-%d %H:%M:%S} · {m.channel} · {m.sender} · from {m.source}"
             for j, v in enumerate(vals):
                 it = QTableWidgetItem(v)
+                it.setToolTip(tip if j < 3 else m.text)
                 if j == 0:
                     it.setData(Qt.UserRole, m.id)
+                if j == 2 and sender.startswith("You"):
+                    it.setForeground(QColor("#9fb8d8"))
                 self.chat.setItem(i, j, it)
         self.chat.resizeRowsToContents()
         self.chat.scrollToBottom()

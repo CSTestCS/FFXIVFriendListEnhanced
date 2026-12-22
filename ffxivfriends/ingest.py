@@ -16,6 +16,10 @@ def _friend_index(db: Database) -> dict[str, int]:
     return {f.name.lower(): f.id for f in db.list_friends()}
 
 
+REPLY_WINDOW = 600  # seconds
+PARSER_VERSION = 2  # bump to make existing installs re-read all chat logs
+
+
 @dataclass
 class AutoAdd:
     """Settings for adding players met in chat to the list automatically."""
@@ -60,6 +64,10 @@ def ingest_chat_entries(
     msgs: list[Message] = []
     status_updates = 0
     met_updates: dict[int, tuple[float, str]] = {}
+    # Your own lines carry no recipient. Attach them to the friend you were
+    # talking with in the same channel (who spoke within REPLY_WINDOW before or after).
+    last_friend: dict[int, tuple[int, float]] = {}   # chat type -> (friend id, ts)
+    pending_mine: dict[int, list[Message]] = {}       # chat type -> your lines waiting for a friend
 
     for e in entries:
         name = extract_name(e.sender)
@@ -91,6 +99,22 @@ def ingest_chat_entries(
                     friend.world = world
 
         fid = friend.id if friend else None
+        if e.type in chatlog.CONVERSATION_TYPES and is_me:
+            mine = Message(friend_id=None, ts=e.ts, channel=e.channel, sender=e.sender, text=e.text,
+                           source="chatlog", source_ref=source_ref)
+            lf = last_friend.get(e.type)
+            if lf and e.ts - lf[1] <= REPLY_WINDOW:
+                mine.friend_id = lf[0]
+                msgs.append(mine)
+            else:
+                pending_mine.setdefault(e.type, []).append(mine)
+            continue
+        if e.type in chatlog.CONVERSATION_TYPES and fid is not None:
+            last_friend[e.type] = (fid, e.ts)
+            for mine in pending_mine.pop(e.type, []):
+                if e.ts - mine.ts <= REPLY_WINDOW:
+                    mine.friend_id = fid
+                    msgs.append(mine)
         if e.type in chatlog.CONVERSATION_TYPES:
             if friends_only and fid is None:
                 continue
@@ -109,6 +133,8 @@ def ingest_chat_entries(
                     status_updates += 1
                     break
 
+    if not friends_only:
+        msgs.extend(m for ms in pending_mine.values() for m in ms)
     for fid, (ts, group) in met_updates.items():
         f = next((x for x in friends if x.id == fid), None)
         if f is None or (f.met_at and f.met_at <= ts):
@@ -126,6 +152,13 @@ def scan_chat_logs(
 ) -> ScanResult:
     """Read new/changed log files (oldest first, so "met" dates are the earliest)."""
     res = ScanResult()
+    if (db.get_setting("chatlog_parser_version", 1) or 1) < PARSER_VERSION:
+        # Earlier versions misread real log files: read everything again and
+        # forget character names that were detected (not typed in) by them.
+        db.reset_logfiles()
+        chars = db.get_setting("my_characters", {}) or {}
+        db.set_setting("my_characters", {k: v for k, v in chars.items() if v.get("manual")})
+        db.set_setting("chatlog_parser_version", PARSER_VERSION)
     my_chars: dict = db.get_setting("my_characters", {}) or {}
     by_folder: dict[str, list[Path]] = {}
     for path in chatlog.find_log_files(game_dir):

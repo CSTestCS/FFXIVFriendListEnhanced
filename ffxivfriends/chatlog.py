@@ -6,22 +6,24 @@ The game saves chat history as binary files in
 This module only *reads* those files. It never touches the game process,
 its memory or its network traffic.
 
-File layout (little endian), as documented by community projects:
-    u32 a, u32 b                 header
-    u32 offsets[b - a]           end/start offsets of each entry, relative
-                                 to the start of the data section
-    data section                 entries
+File layout (little endian), verified against real log files:
+    u32 start, u32 end           header; end - start = number of entries (1000)
+    u32 offsets[end - start]     end offset of each entry, relative to the
+                                 start of the data section
+    data section                 entries (old bytes may follow the last one)
 
 Entry layout:
     u32 timestamp                unix seconds
-    u8  chat type                (Say = 0x0A, Tell = 0x0D, ...)
-    u8  flags
-    ... a few header bytes, then "Sender\\x1FMessage" encoded as an FFXIV
-    "SeString" (UTF-8 text with 0x02 ... 0x03 control payloads).
+    u16 code                     low 7 bits = chat type (Say = 0x0A, FC = 0x18,
+                                 Tell = 0x0D ...); higher bits = sender/target
+    u16 0
+    0x1F <sender> 0x1F <message> FFXIV "SeString" text (UTF-8 with 0x02 ... 0x03
+                                 payloads). Other players' names are player-link
+                                 payloads that include their home world ID;
+                                 your own name is plain text.
 
-Because the exact header semantics are not officially documented, the
-parser below tries the plausible interpretations and keeps the one whose
-offsets and timestamps make sense.
+The parser still checks offsets and timestamps for consistency so a damaged
+or partly written file is skipped rather than misread.
 """
 from __future__ import annotations
 
@@ -205,13 +207,18 @@ def player_link(buf: bytes) -> tuple[str, str] | None:
 def _parse_entry(raw: bytes) -> ChatEntry | None:
     if len(raw) < 8:
         return None
-    ts, ctype, flags = struct.unpack_from("<IBB", raw, 0)
+    ts, code = struct.unpack_from("<IH", raw, 0)
+    # Low 7 bits: chat type (Say = 0x0A ...); the rest says who sent it to whom.
+    ctype, flags = code & 0x7F, code >> 7
     body = raw[6:]
     # skip the remaining fixed header bytes (non-text bytes, never 0x02)
     k = 0
     while k < len(body) and k < 8 and body[k] < 0x20 and body[k] not in (0x02, 0x1F):
         k += 1
     body = body[k:]
+    # Real logs: "\x1f<sender>\x1f<message>" - drop the leading separator.
+    if body[:1] == b"\x1f":
+        body = body[1:]
     split = _split_sender(body)
     if split is None:
         sender_b, msg_b = b"", body
@@ -223,8 +230,11 @@ def _parse_entry(raw: bytes) -> ChatEntry | None:
     world = ""
     if link:
         world = link[1]
-        if not sender:
-            sender = link[0]
+        if link[0].strip():
+            sender = link[0].strip()  # clean name, without world suffix or markers
+    else:
+        # strip markers such as the party-leader diamond around plain names
+        sender = sender.strip(" \u2666\u2605\u25c6\u25c7*")
     return ChatEntry(ts=ts, type=ctype, flags=flags, sender=sender, text=msg, sender_world=world, linked=bool(link))
 
 
@@ -251,6 +261,8 @@ def _try_layout(data: bytes, count: int) -> list[ChatEntry] | None:
     entries = []
     bad = 0
     for s, e in zip(starts, ends):
+        if e <= s:
+            continue  # unused slot
         entry = _parse_entry(data[base + s: base + e])
         if entry is None or not _plausible_ts(entry.ts):
             bad += 1
@@ -337,13 +349,21 @@ def detect_own_name(entries: list[ChatEntry]) -> str:
     return ""
 
 
+def _pack_int(v: int) -> bytes:
+    if v < 0xCF:
+        return bytes([v + 1])
+    return bytes([0xF2, (v >> 8) & 0xFF, v & 0xFF])
+
+
 def _link_bytes(name: str, world: str) -> bytes:
+    """Player link exactly as the game writes it, followed by the visible name."""
     from .worlds import WORLD_IDS
 
-    wid = WORLD_IDS[world]
     nb = name.encode()
-    body = bytes([0x01, 0x01, wid + 1, 0x01, 0xFF, len(nb) + 1]) + nb
-    return bytes([0x02, 0x27, len(body) + 1]) + body + b"\x03"
+    body = bytes([0x01, 0x11]) + _pack_int(WORLD_IDS[world]) + bytes([0x01, 0xFF]) + _pack_int(len(nb)) + nb
+    start = bytes([0x02, 0x27]) + _pack_int(len(body)) + body + b"\x03"
+    end = b"\x02\x27\x07\xcf\x01\x01\x01\xff\x01\x03"
+    return start + nb + end
 
 
 def build_log_bytes(entries: list[tuple]) -> bytes:
@@ -357,7 +377,8 @@ def build_log_bytes(entries: list[tuple]) -> bytes:
         ts, ctype, sender, text = ent[:4]
         world = ent[4] if len(ent) > 4 else ""
         sb = (_link_bytes(sender, world) + sender.encode()) if world else sender.encode()
-        blobs.append(struct.pack("<IBB", ts, ctype, 0) + b"\x00\x00\x00\x00" + sb + b"\x1f" + text.encode())
+        # real layout: u32 time, u16 type, u16 0, 0x1F sender 0x1F message
+        blobs.append(struct.pack("<IHH", ts, ctype, 0) + b"\x1f" + sb + b"\x1f" + text.encode())
     ends, pos = [], 0
     for bl in blobs:
         pos += len(bl)

@@ -98,7 +98,7 @@ def test_scan_chat_logs(db, tmp_path):
         (1700000001, 0x18, "Me Myself", "hi Kae"),
     ]))
     r = scan_chat_logs(db, str(tmp_path))
-    assert (r.files, r.messages, r.status_updates) == (1, 1, 0)
+    assert (r.files, r.messages, r.status_updates) == (1, 2, 0)  # Kae's line + your reply
     assert r.characters == {"FFXIV_CHR0040000000000000": "Me Myself"}
     r = scan_chat_logs(db, str(tmp_path))
     assert (r.files, r.messages) == (0, 0)  # unchanged file is skipped
@@ -206,7 +206,7 @@ def test_auto_add_from_logs(db, tmp_path):
     assert len(r.new_friend_ids) == 3
     assert sorted(db.all_met_as()) == ["Alt Char", "Main Char"]
     pal = db.find_friend("Party Pal")
-    assert db.message_count(pal.id) == 1
+    assert db.message_count(pal.id) == 3  # their line + your two party replies
 
 
 def test_auto_add_disabled_and_ignore(db, tmp_path):
@@ -272,3 +272,102 @@ def test_migrates_old_database(tmp_path):
     d.update_friend(f.id, met_as="Main Char")
     assert d.all_met_as() == ["Main Char"]
     d.close()
+
+
+# ------------------------------------------- real-format regression test
+# Byte patterns copied from a real FFXIV log file (names replaced).
+def _real_entry(ts: int, code: int, payload: bytes) -> bytes:
+    return struct.pack("<IHH", ts, code, 0) + payload
+
+
+def _real_file(blobs: list[bytes]) -> bytes:
+    ends, pos = [], 0
+    for b in blobs:
+        pos += len(b)
+        ends.append(pos)
+    # The game always writes 1000 offset slots; unused ones repeat the end.
+    ends += [pos] * (1000 - len(ends))
+    return struct.pack("<II", 0, 1000) + struct.pack("<1000I", *ends) + b"".join(blobs)
+
+
+def _link(name: bytes, world_byte: int, unk: int = 0x10) -> bytes:
+    body = bytes([0x01, unk, world_byte, 0x01, 0xFF, len(name) + 1]) + name
+    return b"\x02\x27" + bytes([len(body) + 1]) + body + b"\x03"
+
+
+END_LINK = b"\x02\x27\x07\xcf\x01\x01\x01\xff\x01\x03"
+
+REAL_BLOBS = [
+    # system line: empty sender
+    _real_entry(1797653150, 0x0003, b"\x1f\x1fWelcome to Siren!"),
+    # FC login notice: link whose world is "1" (unknown)
+    _real_entry(1797654268, 0x2246, b"\x1f\x1f" + _link(b"Fira Friend", 0x01, 0x01) + b"Fira Friend" + END_LINK
+                + b" has logged in."),
+    # your own FC line: plain name, no link
+    _real_entry(1797654274, 0x0018, b"\x1fMain Char\x1fHiya Fira!"),
+    # a friend's FC line: link (world 57 = Siren) + diamond marker + name
+    _real_entry(1797654288, 0x0018, b"\x1f" + _link(b"Fira Friend", 0x3A) + "\u2666".encode() + b"Fira Friend"
+                + END_LINK + b"\x1fhellos :D"),
+    # cross-world alliance line: colour payloads, party glyph, world icon + world name
+    _real_entry(1797655223, 0x000F, b"\x1f\x02\x13\x03\xe9b\x03" + _link(b"Ally Person", 0x37, 0x1F)
+                + "\ue071".encode() + b"\x02\x13\x03\xe9c\x03\x02\x13\x02\xec\x03Ally Person" + END_LINK
+                + b"\x02\x12\x02Y\x03Faerie\x02\x13\x02\xec\x03\x1fwow, okay thanks red"),
+    # battle message (type 0x29 with relation bits) - must not become a person
+    _real_entry(1797655300, 0x3129, b"\x1f\x1f  \xee\x81\xaf " + _link(b"Some Fighter", 0x60) + b"Some Fighter"
+                + END_LINK + b" takes 8400 damage."),
+]
+
+
+def test_real_format_parsing():
+    entries = chatlog.parse_log_bytes(_real_file(REAL_BLOBS))
+    got = [(e.channel, e.sender, e.sender_world, e.linked, e.text) for e in entries]
+    assert got == [
+        ("Notice", "", "", False, "Welcome to Siren!"),
+        ("FC Login", "", "", False, "Fira Friend has logged in."),
+        ("Free Company", "Main Char", "", False, "Hiya Fira!"),
+        ("Free Company", "Fira Friend", "Siren", True, "hellos :D"),
+        ("Alliance", "Ally Person", "Faerie", True, "wow, okay thanks red"),
+        ("0x29", "", "", False, "Some Fighter takes 8400 damage."),
+    ]
+    assert chatlog.detect_own_name(entries) == "Main Char"
+
+
+def test_real_format_auto_add(db, tmp_path):
+    d = tmp_path / "FFXIV_CHR0040000012345678" / "log"
+    d.mkdir(parents=True)
+    (d / "00000000.log").write_bytes(_real_file(REAL_BLOBS))
+    r = scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True))
+    assert r.characters == {"FFXIV_CHR0040000012345678": "Main Char"}
+    got = sorted((f.name, f.world, f.met_as, f.met_via) for f in db.list_friends())
+    assert got == [("Ally Person", "Faerie", "Main Char", "Alliance"),
+                   ("Fira Friend", "Siren", "Main Char", "Free Company")]
+    fira = db.find_friend("Fira Friend")
+    assert fira.status == "online"
+
+
+def test_own_replies_are_attached(db, tmp_path):
+    _write_logs(tmp_path, "FFXIV_CHR01", [[
+        (1700000000, 0x0A, "Main Char", "Whatcha queued for?"),          # before the friend speaks
+        (1700000010, 0x0A, "Pal Person", "dungeons", "Siren"),
+        (1700000020, 0x0A, "Main Char", "Let's do that"),                # reply
+        (1700000030, 0x18, "Main Char", "unrelated FC line, nobody answers"),
+        (1700009000, 0x0A, "Main Char", "much later, nobody around"),
+    ]])
+    db.add_friend("Pal Person", "Siren")
+    scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=False))
+    f = db.find_friend("Pal Person")
+    assert [(m.sender, m.text) for m in db.messages_for(f.id)] == [
+        ("Main Char", "Whatcha queued for?"), ("Pal Person", "dungeons"), ("Main Char", "Let's do that")]
+
+
+def test_existing_install_rereads_logs_after_parser_fix(db, tmp_path):
+    d = tmp_path / "FFXIV_CHR01" / "log"
+    d.mkdir(parents=True)
+    p = d / "00000000.log"
+    p.write_bytes(_real_file(REAL_BLOBS))
+    # an older version had already marked the file as read (and found nothing)
+    db.set_logfile_state(str(p), p.stat().st_size, p.stat().st_mtime)
+    db.set_setting("my_characters", {"FFXIV_CHR01": {"name": "Wrong Guess", "manual": False}})
+    r = scan_chat_logs(db, str(tmp_path), auto_add=AutoAdd(enabled=True))
+    assert r.files == 1 and r.characters == {"FFXIV_CHR01": "Main Char"}
+    assert len(db.list_friends()) == 2
